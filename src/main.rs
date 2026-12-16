@@ -1,0 +1,26 @@
+//! AudioPulse Tray : moniteur audio dans la zone de notification Windows.
+
+// Pas de console en release.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Hors Windows, seul le code testable est compilé : le reste paraît inutilisé.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+mod analysis;
+mod channels;
+mod config;
+mod model;
+mod vlc;
+
+#[cfg(windows)]
+mod win;
+
+#[cfg(windows)]
+fn main() {
+    win::app::run();
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("AudioPulse Tray ne fonctionne que sous Windows 10/11.");
+    std::process::exit(1);
+}

@@ -1,0 +1,228 @@
+//! Configuration : `%APPDATA%\AudioPulseTray\config.toml`, créée au premier
+//! lancement et relue automatiquement quand elle change.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub poll_interval_ms: u64,
+    /// Installation réelle d'enceintes (« 5.1 », « 7.1.4 »…) ou « auto ».
+    pub speakers: String,
+    pub vlc: VlcConfig,
+    pub ui: UiConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VlcConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub password: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SourcePriority {
+    #[default]
+    Auto,
+    Vlc,
+    Windows,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub source_priority: SourcePriority,
+    pub show_sample_rate: bool,
+    pub show_device_name: bool,
+    /// Secondes sans son avant de passer l'icône en « silence ».
+    pub silence_after_s: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            poll_interval_ms: 1500,
+            speakers: "auto".into(),
+            vlc: VlcConfig::default(),
+            ui: UiConfig::default(),
+        }
+    }
+}
+
+impl Default for VlcConfig {
+    fn default() -> Self {
+        VlcConfig {
+            enabled: true,
+            url: "http://127.0.0.1:8080".into(),
+            password: String::new(),
+            timeout_ms: 250,
+        }
+    }
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        UiConfig {
+            source_priority: SourcePriority::Auto,
+            show_sample_rate: true,
+            show_device_name: true,
+            silence_after_s: 5,
+        }
+    }
+}
+
+impl Config {
+    /// Bornes de sécurité : une valeur absurde ne doit ni figer ni saturer.
+    pub fn sanitized(mut self) -> Self {
+        self.poll_interval_ms = self.poll_interval_ms.clamp(250, 60_000);
+        self.vlc.timeout_ms = self.vlc.timeout_ms.clamp(50, 2_000);
+        self.ui.silence_after_s = self.ui.silence_after_s.clamp(1, 600);
+        self
+    }
+
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str::<Config>(text)
+            .map(Config::sanitized)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Fichier commenté : on l'écrit nous-mêmes plutôt que via serde pour
+    /// garder les explications à chaque sauvegarde.
+    pub fn to_toml(&self) -> String {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let prio = match self.ui.source_priority {
+            SourcePriority::Auto => "auto",
+            SourcePriority::Vlc => "vlc",
+            SourcePriority::Windows => "windows",
+        };
+        format!(
+            r#"# AudioPulse Tray : configuration. Relue automatiquement à chaque enregistrement.
+
+# Intervalle de mise à jour en millisecondes (250 à 60000).
+poll_interval_ms = {poll}
+
+# Ton installation réelle d'enceintes, pour repérer le son envoyé « dans le vide »
+# (canaux qui portent du son sans enceinte derrière).
+# "auto" = ne pas vérifier. Exemples : "2.0", "5.1", "7.1", "5.1.2", "7.1.4".
+speakers = "{speakers}"
+
+[vlc]
+# Dans VLC : Outils > Préférences > Tout afficher > Interface > Interfaces principales,
+# cocher « Web », puis Interfaces principales > Lua > mot de passe.
+# VLC refuse de démarrer son interface web sans mot de passe.
+enabled = {vlc_enabled}
+url = "{vlc_url}"
+password = "{vlc_password}"
+timeout_ms = {vlc_timeout}
+
+[ui]
+# "auto" | "vlc" | "windows"
+source_priority = "{prio}"
+show_sample_rate = {show_sr}
+show_device_name = {show_dev}
+silence_after_s = {silence}
+"#,
+            poll = self.poll_interval_ms,
+            speakers = esc(&self.speakers),
+            vlc_enabled = self.vlc.enabled,
+            vlc_url = esc(&self.vlc.url),
+            vlc_password = esc(&self.vlc.password),
+            vlc_timeout = self.vlc.timeout_ms,
+            show_sr = self.ui.show_sample_rate,
+            show_dev = self.ui.show_device_name,
+            silence = self.ui.silence_after_s,
+        )
+    }
+}
+
+/// `%APPDATA%\AudioPulseTray\config.toml` (jamais à côté de l'exe : Program
+/// Files n'est pas inscriptible).
+pub fn default_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AudioPulseTray").join("config.toml")
+}
+
+/// Charge la config ; la crée si elle n'existe pas. En cas d'erreur de
+/// syntaxe, garde les valeurs par défaut et renvoie le message.
+pub fn load_or_create(path: &Path) -> (Config, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match Config::parse(&text) {
+            Ok(c) => (c, None),
+            Err(e) => (
+                Config::default(),
+                Some(format!("config.toml invalide : {e}")),
+            ),
+        },
+        Err(_) => {
+            let c = Config::default();
+            let err = save(path, &c).err();
+            (c, err)
+        }
+    }
+}
+
+pub fn save(path: &Path, c: &Config) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, c.to_toml()).map_err(|e| e.to_string())
+}
+
+pub fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_keeps_values() {
+        let mut c = Config::default();
+        c.speakers = "5.1.2".into();
+        c.vlc.password = "pa\"ss".into();
+        c.ui.source_priority = SourcePriority::Windows;
+        let back = Config::parse(&c.to_toml()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn partial_file_uses_defaults() {
+        let c = Config::parse("speakers = \"7.1\"\n[vlc]\npassword = \"x\"\n").unwrap();
+        assert_eq!(c.speakers, "7.1");
+        assert_eq!(c.vlc.password, "x");
+        assert_eq!(c.vlc.url, "http://127.0.0.1:8080");
+        assert_eq!(c.poll_interval_ms, 1500);
+    }
+
+    #[test]
+    fn values_are_clamped() {
+        let c = Config::parse("poll_interval_ms = 1\n[vlc]\ntimeout_ms = 99999\n").unwrap();
+        assert_eq!(c.poll_interval_ms, 250);
+        assert_eq!(c.vlc.timeout_ms, 2000);
+    }
+
+    #[test]
+    fn invalid_file_reports_error() {
+        assert!(Config::parse("poll_interval_ms = \"vite\"").is_err());
+    }
+
+    #[test]
+    fn creates_file_when_missing() {
+        let dir = std::env::temp_dir().join(format!("apt-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (c, err) = load_or_create(&path);
+        assert!(err.is_none());
+        assert_eq!(c, Config::default());
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

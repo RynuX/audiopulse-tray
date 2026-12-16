@@ -1,0 +1,218 @@
+//! Structures communes : ce que les collecteurs rapportent et ce que
+//! l'interface affiche.
+
+use crate::channels::MapRow;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Codec {
+    Ac3,
+    Eac3,
+    Dts,
+    DtsHd,
+    TrueHd,
+    Aac,
+    Flac,
+    Mp3,
+    Opus,
+    Vorbis,
+    Alac,
+    Pcm,
+    Unknown(String),
+    /// Code reconnu comme non audio (vidéo, sous-titres).
+    NotAudio,
+}
+
+impl Codec {
+    pub fn from_vlc_fourcc(f: &str) -> Codec {
+        match f.trim().to_lowercase().as_str() {
+            "a52" | "a52b" | "ac3" | "ac-3" => Codec::Ac3,
+            "eac3" | "ec-3" | "ec3" => Codec::Eac3,
+            "dts" | "dtsh" | "dtsl" | "dtse" => Codec::Dts,
+            "dtsx" => Codec::DtsHd,
+            "mlp" | "trhd" | "mlpa" => Codec::TrueHd,
+            "mp4a" | "aac" | "aacp" => Codec::Aac,
+            "flac" => Codec::Flac,
+            "mpga" | "mp3" | "mpa" | ".mp3" => Codec::Mp3,
+            "opus" => Codec::Opus,
+            "vorb" => Codec::Vorbis,
+            "alac" => Codec::Alac,
+            "araw" | "lpcm" | "s16l" | "s16b" | "s24l" | "s24b" | "s32l" | "f32l" | "f64l"
+            | "u8" | "pcm" | "twos" | "sowt" | "fl32" => Codec::Pcm,
+            "h264" | "avc1" | "hevc" | "h265" | "hev1" | "hvc1" | "vp9" | "vp90" | "av01"
+            | "mpgv" | "mp4v" | "wvc1" | "subt" | "ssa" | "tx3g" | "spu" | "dvbs" | "pgs"
+            | "vc1" => Codec::NotAudio,
+            other => Codec::Unknown(other.to_string()),
+        }
+    }
+
+    pub fn is_audio(&self) -> bool {
+        !matches!(self, Codec::NotAudio)
+    }
+
+    /// Format compressé qu'un ampli sait décoder (candidat au bitstream).
+    pub fn is_bitstreamable(&self) -> bool {
+        matches!(
+            self,
+            Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::DtsHd | Codec::TrueHd
+        )
+    }
+
+    /// Nom complet, en texte : les logos Dolby et DTS sont réservés aux
+    /// produits sous licence, on se contente de nommer le format.
+    pub fn display(&self) -> String {
+        match self {
+            Codec::Ac3 => "Dolby Digital (AC3)".into(),
+            Codec::Eac3 => "Dolby Digital Plus (E-AC3)".into(),
+            Codec::Dts => "DTS".into(),
+            Codec::DtsHd => "DTS-HD".into(),
+            Codec::TrueHd => "Dolby TrueHD".into(),
+            Codec::Aac => "AAC".into(),
+            Codec::Flac => "FLAC".into(),
+            Codec::Mp3 => "MP3".into(),
+            Codec::Opus => "Opus".into(),
+            Codec::Vorbis => "Vorbis".into(),
+            Codec::Alac => "ALAC".into(),
+            Codec::Pcm => "PCM".into(),
+            Codec::Unknown(s) if s.is_empty() => "Codec inconnu".into(),
+            Codec::Unknown(s) => s.to_uppercase(),
+            Codec::NotAudio => "—".into(),
+        }
+    }
+
+    /// Nom court pour le tooltip (127 caractères au total).
+    pub fn short(&self) -> String {
+        match self {
+            Codec::Ac3 => "Dolby Digital".into(),
+            Codec::Eac3 => "Dolby Digital Plus".into(),
+            Codec::TrueHd => "Dolby TrueHD".into(),
+            other => other.display(),
+        }
+    }
+}
+
+/// Situation résumée, par ordre de gravité décroissante pour l'icône.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Situation {
+    /// Des canaux portent du son sans enceinte déclarée.
+    Void,
+    /// La source a plus de canaux que la sortie : mélangés (downmix).
+    Merged,
+    /// Flux compressé envoyé tel quel à l'ampli (probable).
+    Bitstream,
+    /// Plus de canaux actifs que la source n'en contient.
+    Upmix,
+    /// Aucun son depuis quelques secondes.
+    Silence,
+    Normal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleFormat {
+    pub channel_mask: u32,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits: u16,
+    pub float: bool,
+}
+
+impl SampleFormat {
+    pub fn describe(&self) -> String {
+        let kind = if self.float { "float" } else { "entier" };
+        format!("PCM {} {} bits", kind, self.bits)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppActivity {
+    pub name: String,
+    pub pid: u32,
+    /// Pic récent, 0..1.
+    pub peak: f32,
+}
+
+/// Ce que Windows rapporte (collecteur WASAPI).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowsAudio {
+    pub device_name: String,
+    pub device_id: String,
+    pub mix: Option<SampleFormat>,
+    /// Pic récent par canal du mixeur, dans l'ordre du masque.
+    pub peaks: Vec<f32>,
+    pub apps: Vec<AppActivity>,
+    pub error: Option<String>,
+}
+
+/// Une étape du trajet du son.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stage {
+    pub step: &'static str,
+    pub via: String,
+    /// Nom du format en majuscules (badge typographique), si connu.
+    pub codec_badge: Option<String>,
+    pub title: String,
+    pub line: String,
+    pub sub: String,
+    /// Texte de la flèche qui mène à cette étape, et son ton.
+    pub arrow: Option<(String, Tone)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tone {
+    #[default]
+    Ok,
+    Warn,
+    Bad,
+    Bitstream,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Meter {
+    pub name: &'static str,
+    pub level: f32,
+}
+
+/// Tout ce que l'interface affiche, calculé par l'agrégateur.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub situation: Situation,
+    /// Une source configurée ne répond pas (point jaune sur l'icône).
+    pub partial: bool,
+    /// Texte de l'icône : « 5.1 », « 7.1 ».
+    pub badge: String,
+    /// Des canaux de hauteur sont présents (deux points sur l'icône).
+    pub heights: bool,
+    pub status_line: String,
+    pub stages: Vec<Stage>,
+    pub map: Vec<MapRow>,
+    pub declared_label: Option<String>,
+    pub meters: Vec<Meter>,
+    pub warnings: Vec<(String, Tone)>,
+    pub apps: Vec<AppActivity>,
+    pub tooltip: String,
+    /// Résumé multi-ligne pour « Copier le résumé ».
+    pub summary: String,
+    /// Ligne d'état en tête du menu contextuel.
+    pub menu_header: String,
+}
+
+impl Snapshot {
+    pub fn empty(msg: &str) -> Snapshot {
+        Snapshot {
+            situation: Situation::Silence,
+            partial: false,
+            badge: "…".into(),
+            heights: false,
+            status_line: msg.into(),
+            stages: Vec::new(),
+            map: Vec::new(),
+            declared_label: None,
+            meters: Vec::new(),
+            warnings: Vec::new(),
+            apps: Vec::new(),
+            tooltip: format!("AudioPulse\n{msg}"),
+            summary: msg.into(),
+            menu_header: msg.into(),
+        }
+    }
+}
