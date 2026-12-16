@@ -1,0 +1,768 @@
+//! Agrégateur : fusionne VLC et Windows en un `Snapshot` affichable,
+//! et détecte fusion (downmix), son dans le vide, upmix, bitstream, silence.
+
+use crate::channels::{self, Layout, Route};
+use crate::config::{Config, SourcePriority};
+use crate::model::*;
+use crate::vlc::{PlayState, VlcError, VlcStatus};
+use std::time::Duration;
+
+/// Seuil de « canal actif » : environ −60 dBFS.
+pub const ACTIVE_THRESHOLD: f32 = 0.001;
+/// Limite Windows de `NOTIFYICONDATAW::szTip` (128 avec le zéro final).
+pub const TOOLTIP_MAX: usize = 127;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VlcProbe {
+    Disabled,
+    NotRunning,
+    Ok(VlcStatus),
+    Err(VlcError),
+}
+
+pub struct Inputs<'a> {
+    pub cfg: &'a Config,
+    pub vlc: &'a VlcProbe,
+    pub win: &'a WindowsAudio,
+    /// Depuis combien de temps aucun canal ne dépasse le seuil.
+    pub silent_for: Duration,
+}
+
+/// Source retenue côté lecteur.
+struct Source<'a> {
+    player: &'static str,
+    status: &'a VlcStatus,
+    codec: Codec,
+    mask: Option<u32>,
+    sample_rate: Option<u32>,
+    bitrate: Option<u32>,
+    language: Option<String>,
+    tracks: usize,
+}
+
+pub fn khz(hz: u32) -> String {
+    if hz.is_multiple_of(1000) {
+        format!("{} kHz", hz / 1000)
+    } else {
+        let s = format!("{:.1}", hz as f64 / 1000.0);
+        format!("{} kHz", s.replace('.', ","))
+    }
+}
+
+fn names(bits: &[u32]) -> String {
+    bits.iter()
+        .map(|b| channels::short_name(*b))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn analyze(inp: &Inputs) -> Snapshot {
+    let cfg = inp.cfg;
+    let win = inp.win;
+    let declared = Layout::parse(&cfg.speakers);
+
+    let Some(mix) = win.mix.as_ref() else {
+        let msg = win
+            .error
+            .clone()
+            .unwrap_or_else(|| "Aucun périphérique de sortie".into());
+        let mut s = Snapshot::empty(&msg);
+        s.badge = "?".into();
+        return s;
+    };
+    let out_mask = if mix.channel_mask != 0 {
+        mix.channel_mask
+    } else {
+        channels::default_mask_for_count(mix.channels)
+    };
+    let out_pos = channels::positions(out_mask);
+    let out_layout = Layout::from_mask(out_mask);
+
+    // Masque des canaux qui portent du son.
+    let mut active_mask = 0u32;
+    let mut meters = Vec::new();
+    for (i, bit) in out_pos.iter().enumerate() {
+        let level = win.peaks.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        if level > ACTIVE_THRESHOLD {
+            active_mask |= bit;
+        }
+        meters.push(Meter {
+            name: channels::short_name(*bit),
+            level,
+        });
+    }
+
+    // Source lecteur.
+    let vlc_status = match inp.vlc {
+        VlcProbe::Ok(s) if cfg.ui.source_priority != SourcePriority::Windows => Some(s),
+        _ => None,
+    };
+    let source: Option<Source> = vlc_status.and_then(|s| {
+        if s.state == PlayState::Stopped {
+            return None;
+        }
+        let a = s.main_audio()?;
+        Some(Source {
+            player: "VLC",
+            status: s,
+            codec: a.codec.clone(),
+            mask: a.channel_mask,
+            sample_rate: a.sample_rate,
+            bitrate: a.bitrate_kbps,
+            language: a.language.clone(),
+            tracks: s.audio.len(),
+        })
+    });
+    let playing = source
+        .as_ref()
+        .is_some_and(|s| s.status.state == PlayState::Playing);
+
+    let player_app_peak = win
+        .apps
+        .iter()
+        .filter(|a| a.name.to_lowercase().starts_with("vlc"))
+        .map(|a| a.peak)
+        .fold(0.0f32, f32::max);
+    let loudest = win.apps.iter().max_by(|a, b| a.peak.total_cmp(&b.peak));
+    let player_is_loudest = loudest.is_none_or(|a| a.name.to_lowercase().starts_with("vlc"));
+
+    let bitstream = playing
+        && source.as_ref().is_some_and(|s| s.codec.is_bitstreamable())
+        && player_app_peak <= ACTIVE_THRESHOLD
+        && active_mask == 0;
+
+    let source_mask = if bitstream {
+        None
+    } else {
+        source.as_ref().and_then(|s| s.mask)
+    };
+    let map = if bitstream {
+        Vec::new()
+    } else {
+        channels::build_map(source_mask, out_mask, active_mask, declared)
+    };
+    let merged: Vec<u32> = map
+        .iter()
+        .filter(|r| matches!(r.route, Route::Merged(_)))
+        .filter_map(|r| r.source)
+        .collect();
+    let void: Vec<u32> = map
+        .iter()
+        .filter(|r| r.route == Route::Void)
+        .filter_map(|r| r.windows)
+        .collect();
+
+    let upmix = match (source_mask, playing && player_is_loudest && !bitstream) {
+        (Some(sm), true) => {
+            let src_n = sm.count_ones();
+            let act_n = active_mask.count_ones();
+            (act_n > src_n).then(|| {
+                (
+                    Layout::from_mask(sm).label(),
+                    Layout::from_mask(active_mask).label(),
+                )
+            })
+        }
+        _ => None,
+    };
+
+    let silence = active_mask == 0
+        && !bitstream
+        && inp.silent_for >= Duration::from_secs(cfg.ui.silence_after_s);
+
+    let situation = if !void.is_empty() {
+        Situation::Void
+    } else if !merged.is_empty() {
+        Situation::Merged
+    } else if bitstream {
+        Situation::Bitstream
+    } else if upmix.is_some() {
+        Situation::Upmix
+    } else if silence {
+        Situation::Silence
+    } else {
+        Situation::Normal
+    };
+
+    let vlc_error = match inp.vlc {
+        VlcProbe::Err(e) => Some(e.clone()),
+        _ => None,
+    };
+    let partial = vlc_error.is_some();
+
+    // ---- Badge -------------------------------------------------------------
+    let (badge, heights) = if bitstream {
+        match source.as_ref().and_then(|s| s.mask) {
+            Some(m) => (Layout::from_mask(m).badge(), Layout::from_mask(m).top > 0),
+            None => ("BS".into(), false),
+        }
+    } else {
+        (out_layout.badge(), out_layout.top > 0)
+    };
+
+    // ---- Étapes ------------------------------------------------------------
+    let mut stages = Vec::new();
+    match &source {
+        Some(s) => {
+            let mut line = Vec::new();
+            if let Some(m) = s.mask {
+                line.push(format!("{} canaux", m.count_ones()));
+            }
+            if let Some(sr) = s.sample_rate {
+                line.push(khz(sr));
+            }
+            if let Some(b) = s.bitrate {
+                line.push(format!("{b} kb/s"));
+            }
+            let mut sub = Vec::new();
+            if let Some(l) = &s.language {
+                sub.push(format!("Piste « {l} »"));
+            }
+            if s.tracks > 1 {
+                sub.push(format!(
+                    "{} pistes audio, la 1re est affichée (VLC ne dit pas laquelle est active)",
+                    s.tracks
+                ));
+            }
+            if s.status.state == PlayState::Paused {
+                sub.push("en pause".into());
+            }
+            if let Some(t) = &s.status.title {
+                sub.push(t.clone());
+            }
+            let layout = s
+                .mask
+                .map(|m| format!(" {}", Layout::from_mask(m).label()))
+                .unwrap_or_default();
+            stages.push(Stage {
+                step: "1 · Ce que joue l'app",
+                via: format!("{} (HTTP)", s.player),
+                codec_badge: Some(s.codec.display().to_uppercase()),
+                title: format!("{}{}", s.codec.display(), layout),
+                line: line.join(" · "),
+                sub: sub.join(" · "),
+                arrow: None,
+            });
+        }
+        None => {
+            let (title, sub) = match loudest.filter(|a| a.peak > ACTIVE_THRESHOLD) {
+                Some(a) => (
+                    a.name.clone(),
+                    "Appli la plus forte en ce moment".to_string(),
+                ),
+                None => ("Aucune appli n'émet de son".to_string(), String::new()),
+            };
+            stages.push(Stage {
+                step: "1 · Ce que joue l'app",
+                via: "non exposé".into(),
+                codec_badge: None,
+                title,
+                line: "Format d'origine inconnu : Windows ne le publie pas".into(),
+                sub,
+                arrow: None,
+            });
+        }
+    }
+
+    // Flèche vers le mixeur.
+    let mut arrow2: Vec<(String, Tone)> = Vec::new();
+    if source.is_some() {
+        if bitstream {
+            arrow2.push((
+                "Bitstream probable : le lecteur contourne le mixeur".into(),
+                Tone::Bitstream,
+            ));
+        } else {
+            if !merged.is_empty() {
+                let src_l = source_mask
+                    .map(|m| Layout::from_mask(m).label())
+                    .unwrap_or_default();
+                arrow2.push((
+                    format!(
+                        "Downmix {src_l} → {} : {} fusionnés",
+                        out_layout.label(),
+                        names(&merged)
+                    ),
+                    Tone::Warn,
+                ));
+            }
+            if let Some((from, to)) = &upmix {
+                arrow2.push((format!("Upmix {from} → {to}"), Tone::Info));
+            }
+            if let Some(sr) = source.as_ref().and_then(|s| s.sample_rate) {
+                if sr != mix.sample_rate {
+                    arrow2.push((
+                        format!("Rééchantillonné {} → {}", khz(sr), khz(mix.sample_rate)),
+                        Tone::Warn,
+                    ));
+                }
+            }
+            if arrow2.is_empty() {
+                arrow2.push(("Décodé en PCM, canaux inchangés".into(), Tone::Ok));
+            }
+        }
+    }
+    let arrow2 = if arrow2.is_empty() {
+        None
+    } else {
+        let tone = arrow2
+            .iter()
+            .map(|a| a.1)
+            .max_by_key(|t| tone_rank(*t))
+            .unwrap_or(Tone::Ok);
+        Some((
+            arrow2
+                .into_iter()
+                .map(|a| a.0)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            tone,
+        ))
+    };
+
+    if bitstream {
+        stages.push(Stage {
+            step: "2 · Mixeur Windows",
+            via: "WASAPI".into(),
+            codec_badge: None,
+            title: "Contourné (mode exclusif probable)".into(),
+            line: "Aucun niveau mesuré pendant la lecture".into(),
+            sub: format!(
+                "Format du mixeur ignoré : {} · {}",
+                out_layout.label(),
+                khz(mix.sample_rate)
+            ),
+            arrow: arrow2,
+        });
+    } else {
+        stages.push(Stage {
+            step: "2 · Mixeur Windows",
+            via: "WASAPI".into(),
+            codec_badge: None,
+            title: mix.describe(),
+            line: format!(
+                "{} canaux ({}) · {}",
+                out_pos.len(),
+                out_layout.label(),
+                khz(mix.sample_rate)
+            ),
+            sub: "Mode partagé".into(),
+            arrow: arrow2,
+        });
+    }
+
+    let arrow3 = if bitstream {
+        Some(("Décodé par l'ampli".to_string(), Tone::Bitstream))
+    } else if !void.is_empty() {
+        Some((format!("{} canaux sans enceinte", void.len()), Tone::Bad))
+    } else {
+        Some(("Envoyé tel quel".to_string(), Tone::Ok))
+    };
+    stages.push(Stage {
+        step: "3 · Sortie",
+        via: "Périphérique".into(),
+        codec_badge: None,
+        title: win.device_name.clone(),
+        line: match declared {
+            Some(d) if void.is_empty() => {
+                format!("Installation déclarée : {} · conforme", d.label())
+            }
+            Some(d) => format!("Installation déclarée : {}", d.label()),
+            None => "Installation non déclarée (speakers = \"auto\")".into(),
+        },
+        sub: String::new(),
+        arrow: arrow3,
+    });
+
+    // ---- Alertes -----------------------------------------------------------
+    let mut warnings = Vec::new();
+    if !void.is_empty() {
+        warnings.push((
+            format!(
+                "{} portent du son mais ton installation ({}) n'a pas d'enceinte pour eux. Selon l'ampli, ils sont redistribués ou perdus. Règle Windows sur ta vraie installation.",
+                names(&void),
+                declared.map(|d| d.label()).unwrap_or_default()
+            ),
+            Tone::Bad,
+        ));
+    }
+    if !merged.is_empty() {
+        warnings.push((
+            format!(
+                "{} de la source sont mélangés dans d'autres canaux. Normal si tu as moins d'enceintes ; sinon règle Windows en {}.",
+                names(&merged),
+                source_mask.map(|m| Layout::from_mask(m).label()).unwrap_or_default()
+            ),
+            Tone::Warn,
+        ));
+    }
+    if bitstream {
+        warnings.push((
+            "Déduit : format Dolby/DTS en lecture et aucun son dans le mixeur. Pas de niveau par canal en bitstream.".into(),
+            Tone::Bitstream,
+        ));
+    }
+    if let Some(e) = &vlc_error {
+        let hint = match e {
+            VlcError::NoPassword | VlcError::Unauthorized => {
+                " Renseigne [vlc] password dans Paramètres."
+            }
+            VlcError::NotListening => " Active l'interface « Web » dans les préférences de VLC.",
+            _ => "",
+        };
+        warnings.push((format!("{}.{hint}", e.message()), Tone::Warn));
+    }
+    if let Some(e) = &win.error {
+        warnings.push((e.clone(), Tone::Warn));
+    }
+
+    // ---- Tooltip -----------------------------------------------------------
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(match (&source, &vlc_error) {
+        (Some(s), _) => {
+            let mut l = format!("{} ▶ {}", s.player, s.codec.short());
+            if let Some(m) = s.mask {
+                l.push(' ');
+                l.push_str(&Layout::from_mask(m).label());
+            }
+            if cfg.ui.show_sample_rate {
+                if let Some(sr) = s.sample_rate {
+                    l.push_str(&format!(" · {}", khz(sr)));
+                }
+            }
+            if bitstream {
+                l.push_str(" (bitstream)");
+            }
+            l
+        }
+        (None, Some(e)) => format!("VLC : {}", e.message()),
+        (None, None) => match loudest.filter(|a| a.peak > ACTIVE_THRESHOLD) {
+            Some(a) => format!("{} ▶ son actif", a.name),
+            None if silence => "Silence".to_string(),
+            None => "Aucune appli n'émet de son".to_string(),
+        },
+    });
+    lines.push(if bitstream {
+        "Windows : mixeur contourné".to_string()
+    } else if cfg.ui.show_sample_rate {
+        format!(
+            "Windows : {} canaux · {}",
+            out_pos.len(),
+            khz(mix.sample_rate)
+        )
+    } else {
+        format!("Windows : {} canaux", out_pos.len())
+    });
+    if !void.is_empty() {
+        lines.push(format!("✕ {} sans enceinte", names(&void)));
+    } else if !merged.is_empty() {
+        lines.push(format!("↓ {} fusionnés", names(&merged)));
+    } else if let Some((from, to)) = &upmix {
+        lines.push(format!("↑ Upmix {from} → {to}"));
+    }
+    if cfg.ui.show_device_name {
+        lines.push(format!("Sortie : {}", win.device_name));
+    }
+    let tooltip = fit_tooltip(lines.clone(), TOOLTIP_MAX);
+
+    let menu_header = {
+        let first = lines.first().cloned().unwrap_or_default();
+        truncate(&format!("{first} → {}", win.device_name), 70)
+    };
+
+    let status_line = match situation {
+        Situation::Void => format!("{} canaux sans enceinte", void.len()),
+        Situation::Merged => format!("{} canaux fusionnés", merged.len()),
+        Situation::Bitstream => "Bitstream".into(),
+        Situation::Upmix => "Upmix".into(),
+        Situation::Silence => "Silence".into(),
+        Situation::Normal if playing => "Lecture".into(),
+        Situation::Normal => "Actif".into(),
+    };
+
+    let mut summary = String::from("AudioPulse Tray\n");
+    for st in &stages {
+        if let Some((a, _)) = &st.arrow {
+            summary.push_str(&format!("  ↓ {a}\n"));
+        }
+        summary.push_str(&format!("{} [{}] : {}", st.step, st.via, st.title));
+        if !st.line.is_empty() {
+            summary.push_str(&format!(" — {}", st.line));
+        }
+        summary.push('\n');
+    }
+    for (w, _) in &warnings {
+        summary.push_str(&format!("! {w}\n"));
+    }
+
+    Snapshot {
+        situation,
+        partial,
+        badge,
+        heights,
+        status_line,
+        stages,
+        map,
+        declared_label: declared.map(|d| d.label()),
+        meters: if bitstream {
+            meters
+                .into_iter()
+                .map(|m| Meter { level: 0.0, ..m })
+                .collect()
+        } else {
+            meters
+        },
+        warnings,
+        apps: {
+            let mut a: Vec<AppActivity> = win
+                .apps
+                .iter()
+                .filter(|a| a.peak > ACTIVE_THRESHOLD)
+                .cloned()
+                .collect();
+            a.sort_by(|x, y| y.peak.total_cmp(&x.peak));
+            a.truncate(5);
+            a
+        },
+        tooltip,
+        summary,
+        menu_header,
+    }
+}
+
+fn tone_rank(t: Tone) -> u8 {
+    match t {
+        Tone::Ok => 0,
+        Tone::Info => 1,
+        Tone::Bitstream => 2,
+        Tone::Warn => 3,
+        Tone::Bad => 4,
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// Raccourcit la ligne la plus longue jusqu'à tenir dans `max` caractères
+/// UTF-16 (l'unité de `szTip`), pour ne jamais être tronqué n'importe où.
+pub fn fit_tooltip(mut lines: Vec<String>, max: usize) -> String {
+    let len16 = |l: &Vec<String>| l.join("\n").encode_utf16().count();
+    while len16(&lines) > max {
+        let (idx, longest) = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, l.chars().count()))
+            .max_by_key(|x| x.1)
+            .unwrap_or((0, 0));
+        if longest <= 12 {
+            lines.pop();
+            continue;
+        }
+        let over = len16(&lines) - max;
+        let keep = longest.saturating_sub(over + 1).max(10);
+        lines[idx] = truncate(&lines[idx], keep);
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use crate::channels::{MASK_5_1, MASK_7_1, MASK_STEREO};
+    use crate::vlc::AudioStream;
+
+    fn win(mask: u32, peaks: &[f32], apps: &[(&str, f32)]) -> WindowsAudio {
+        WindowsAudio {
+            device_name: "Ampli AV (HDMI)".into(),
+            device_id: "x".into(),
+            mix: Some(SampleFormat {
+                channel_mask: mask,
+                channels: mask.count_ones() as u16,
+                sample_rate: 48000,
+                bits: 32,
+                float: true,
+            }),
+            peaks: peaks.to_vec(),
+            apps: apps
+                .iter()
+                .enumerate()
+                .map(|(i, (n, p))| AppActivity {
+                    name: n.to_string(),
+                    pid: i as u32,
+                    peak: *p,
+                })
+                .collect(),
+            error: None,
+        }
+    }
+
+    fn vlc(codec: Codec, mask: u32, sr: u32) -> VlcProbe {
+        VlcProbe::Ok(VlcStatus {
+            state: PlayState::Playing,
+            title: Some("film.mkv".into()),
+            audio: vec![AudioStream {
+                name: "Stream 1".into(),
+                codec,
+                channel_mask: Some(mask),
+                sample_rate: Some(sr),
+                bitrate_kbps: None,
+                language: Some("French".into()),
+            }],
+        })
+    }
+
+    fn run(cfg: &Config, v: &VlcProbe, w: &WindowsAudio) -> Snapshot {
+        analyze(&Inputs {
+            cfg,
+            vlc: v,
+            win: w,
+            silent_for: Duration::ZERO,
+        })
+    }
+
+    #[test]
+    fn normal_film() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &vlc(Codec::Eac3, MASK_5_1, 48000),
+            &win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]),
+        );
+        assert_eq!(s.situation, Situation::Normal);
+        assert_eq!(s.badge, "5.1");
+        assert!(
+            s.tooltip
+                .starts_with("VLC ▶ Dolby Digital Plus 5.1 · 48 kHz"),
+            "{}",
+            s.tooltip
+        );
+        assert!(s.tooltip.encode_utf16().count() <= TOOLTIP_MAX);
+    }
+
+    #[test]
+    fn seven_one_on_five_one_is_merged() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &vlc(Codec::Dts, MASK_7_1, 48000),
+            &win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]),
+        );
+        assert_eq!(s.situation, Situation::Merged);
+        assert!(s.tooltip.contains("↓ BL, BR fusionnés"), "{}", s.tooltip);
+        assert_eq!(s.stages[1].arrow.as_ref().unwrap().1, Tone::Warn);
+    }
+
+    #[test]
+    fn seven_one_mix_with_declared_five_one_is_void() {
+        let mut cfg = Config::default();
+        cfg.speakers = "5.1".into();
+        let s = run(
+            &cfg,
+            &vlc(Codec::Dts, MASK_7_1, 48000),
+            &win(MASK_7_1, &[0.5; 8], &[("vlc.exe", 0.5)]),
+        );
+        assert_eq!(s.situation, Situation::Void);
+        assert!(
+            s.tooltip.contains("✕ BL, BR sans enceinte"),
+            "{}",
+            s.tooltip
+        );
+    }
+
+    #[test]
+    fn bitstream_is_inferred() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &vlc(Codec::TrueHd, MASK_7_1, 48000),
+            &win(MASK_5_1, &[0.0; 6], &[]),
+        );
+        assert_eq!(s.situation, Situation::Bitstream);
+        assert_eq!(s.badge, "7.1");
+        assert!(s.map.is_empty());
+    }
+
+    #[test]
+    fn upmix_stereo_source() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &vlc(Codec::Aac, MASK_STEREO, 48000),
+            &win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]),
+        );
+        assert_eq!(s.situation, Situation::Upmix);
+        assert!(s.tooltip.contains("↑ Upmix 2.0 → 5.1"));
+    }
+
+    #[test]
+    fn resampling_is_reported() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &vlc(Codec::Flac, MASK_STEREO, 44100),
+            &win(MASK_STEREO, &[0.5; 2], &[("vlc.exe", 0.5)]),
+        );
+        assert!(s.stages[1]
+            .arrow
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("44,1 kHz → 48 kHz"));
+    }
+
+    #[test]
+    fn windows_only_and_silence() {
+        let cfg = Config::default();
+        let w = win(MASK_7_1, &[0.0; 8], &[]);
+        let s = analyze(&Inputs {
+            cfg: &cfg,
+            vlc: &VlcProbe::NotRunning,
+            win: &w,
+            silent_for: Duration::from_secs(10),
+        });
+        assert_eq!(s.situation, Situation::Silence);
+        assert_eq!(s.badge, "7.1");
+        let w = win(MASK_7_1, &[0.4; 8], &[("game.exe", 0.4)]);
+        let s = run(&cfg, &VlcProbe::NotRunning, &w);
+        assert_eq!(s.situation, Situation::Normal);
+        assert!(s.tooltip.starts_with("game.exe ▶ son actif"));
+    }
+
+    #[test]
+    fn vlc_error_is_partial() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &VlcProbe::Err(VlcError::NoPassword),
+            &win(MASK_STEREO, &[0.3; 2], &[("vlc.exe", 0.3)]),
+        );
+        assert!(s.partial);
+        assert!(s.tooltip.starts_with("VLC : mot de passe"));
+    }
+
+    #[test]
+    fn tooltip_always_fits() {
+        let long = "x".repeat(200);
+        let t = fit_tooltip(
+            vec![long.clone(), "Windows : 8 canaux".into(), long],
+            TOOLTIP_MAX,
+        );
+        assert!(t.encode_utf16().count() <= TOOLTIP_MAX);
+        assert!(t.contains("Windows : 8 canaux"));
+    }
+
+    #[test]
+    fn khz_format() {
+        assert_eq!(khz(48000), "48 kHz");
+        assert_eq!(khz(44100), "44,1 kHz");
+        assert_eq!(khz(88200), "88,2 kHz");
+    }
+}

@@ -1,0 +1,649 @@
+//! Boucle principale : icône de notification, menu, thread de collecte.
+//!
+//! Deux threads :
+//! * le thread UI (celui-ci) possède toutes les fenêtres et ne fait jamais
+//!   d'appel bloquant ;
+//! * le thread de collecte (MTA COM) interroge WASAPI et VLC, calcule un
+//!   `Snapshot`, le dépose dans un `Mutex` et prévient l'UI par `PostMessage`.
+
+use super::detail::{self, Detail};
+use super::icon::{self, IconSpec};
+use super::util::{self, copy_wide, wide};
+use super::{process, wasapi::Wasapi};
+use crate::analysis::{self, Inputs, VlcProbe};
+use crate::config::{self, Config, SourcePriority};
+use crate::model::{Snapshot, WindowsAudio};
+use crate::vlc;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_SNAPSHOT: u32 = WM_APP + 2;
+const TRAY_ID: u32 = 1;
+
+const ID_DETAILS: usize = 100;
+const ID_COPY: usize = 101;
+const ID_REFRESH: usize = 102;
+const ID_PRIO_AUTO: usize = 110;
+const ID_PRIO_VLC: usize = 111;
+const ID_PRIO_WIN: usize = 112;
+const ID_SETTINGS: usize = 120;
+const ID_SOUND: usize = 121;
+const ID_AUTOSTART: usize = 122;
+const ID_ABOUT: usize = 123;
+const ID_QUIT: usize = 199;
+
+enum Cmd {
+    Refresh,
+    Quit,
+}
+
+struct Shared {
+    snapshot: Mutex<Snapshot>,
+    detail_open: AtomicBool,
+    priority: Mutex<SourcePriority>,
+}
+
+struct App {
+    hwnd: HWND,
+    shared: Arc<Shared>,
+    tx: Sender<Cmd>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    icon: Option<HICON>,
+    icon_spec: Option<IconSpec>,
+    taskbar_created: u32,
+    config_path: PathBuf,
+    detail: Detail,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+pub fn run() {
+    unsafe {
+        // Une seule instance : sinon deux icônes identiques.
+        let _mutex = CreateMutexW(None, true, w!("Local\\AudioPulseTray.SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let config_path = config::default_path();
+        let (cfg, cfg_err) = config::load_or_create(&config_path);
+
+        let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+        let class = w!("AudioPulseTray.Hidden");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        detail::register_class(hinst);
+
+        // Fenêtre cachée « normale » (pas HWND_MESSAGE) : elle seule reçoit
+        // le message TaskbarCreated quand l'Explorateur redémarre.
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            w!("AudioPulse Tray"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+
+        let shared = Arc::new(Shared {
+            snapshot: Mutex::new(Snapshot::empty(cfg_err.as_deref().unwrap_or("Démarrage…"))),
+            detail_open: AtomicBool::new(false),
+            priority: Mutex::new(cfg.ui.source_priority),
+        });
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let shared = shared.clone();
+            let path = config_path.clone();
+            let hwnd_raw = hwnd.0 as isize;
+            std::thread::Builder::new()
+                .name("collecte".into())
+                .spawn(move || collector(hwnd_raw, shared, rx, path, cfg))
+                .ok()
+        };
+
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        APP.with(|a| {
+            *a.borrow_mut() = Some(App {
+                hwnd,
+                shared,
+                tx,
+                worker,
+                icon: None,
+                icon_spec: None,
+                taskbar_created,
+                config_path,
+                detail: Detail::new(hinst),
+            })
+        });
+        with_app(|app| app.add_tray_icon());
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            // Touches (Échap, Ctrl+C) de la fenêtre de détail.
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
+            app.remove_tray_icon();
+            let _ = app.tx.send(Cmd::Quit);
+            if let Some(h) = app.worker.take() {
+                let _ = h.join();
+            }
+            if let Some(i) = app.icon.take() {
+                let _ = DestroyIcon(i);
+            }
+        }
+    }
+}
+
+impl App {
+    fn icon_size(&self) -> i32 {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16)
+    }
+
+    fn nid(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ID,
+            ..Default::default()
+        }
+    }
+
+    fn add_tray_icon(&mut self) {
+        let snap = self.shared.snapshot.lock().map(|s| s.clone()).ok();
+        self.icon_spec = None;
+        let mut nid = self.nid();
+        nid.uFlags = NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        copy_wide(&mut nid.szTip, "AudioPulse Tray");
+        if let Some(s) = &snap {
+            if let Some(i) = self.make_icon(s) {
+                nid.hIcon = i;
+                nid.uFlags |= NIF_ICON;
+            }
+            copy_wide(&mut nid.szTip, &s.tooltip);
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
+    fn remove_tray_icon(&self) {
+        let nid = self.nid();
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
+    /// Recrée l'icône seulement si son apparence change.
+    fn make_icon(&mut self, s: &Snapshot) -> Option<HICON> {
+        let spec = IconSpec {
+            badge: s.badge.clone(),
+            situation: s.situation,
+            partial: s.partial,
+            heights: s.heights,
+            light: util::light_taskbar(),
+        };
+        if self.icon_spec.as_ref() == Some(&spec) {
+            return None;
+        }
+        let new = icon::render(&spec, self.icon_size())?;
+        if let Some(old) = self.icon.replace(new) {
+            unsafe {
+                let _ = DestroyIcon(old);
+            }
+        }
+        self.icon_spec = Some(spec);
+        Some(new)
+    }
+
+    fn on_snapshot(&mut self) {
+        let Ok(s) = self.shared.snapshot.lock().map(|s| s.clone()) else {
+            return;
+        };
+        let mut nid = self.nid();
+        nid.uFlags = NIF_TIP;
+        copy_wide(&mut nid.szTip, &s.tooltip);
+        if let Some(i) = self.make_icon(&s) {
+            nid.hIcon = i;
+            nid.uFlags |= NIF_ICON;
+        }
+        unsafe {
+            if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                // L'Explorateur a pu perdre l'icône : on la remet.
+                self.add_tray_icon();
+            }
+        }
+        // Le collecteur accélère quand la fenêtre est ouverte : on resynchronise
+        // ce drapeau ici au cas où un message de fermeture aurait été perdu.
+        self.shared
+            .detail_open
+            .store(self.detail.is_open(), Ordering::Relaxed);
+        if self.detail.is_open() {
+            let badge_icon = icon::render(
+                &IconSpec {
+                    badge: s.badge.clone(),
+                    situation: s.situation,
+                    partial: s.partial,
+                    heights: s.heights,
+                    light: false,
+                },
+                32,
+            );
+            self.detail.update(s, badge_icon);
+        }
+    }
+
+    fn toggle_detail(&mut self) {
+        if self.detail.is_open() {
+            self.detail.close();
+            self.shared.detail_open.store(false, Ordering::Relaxed);
+            return;
+        }
+        if self.detail.just_closed() {
+            // Le clic sur l'icône vient de fermer la fenêtre (perte de focus) :
+            // ne pas la rouvrir aussitôt.
+            return;
+        }
+        let Ok(s) = self.shared.snapshot.lock().map(|s| s.clone()) else {
+            return;
+        };
+        let badge_icon = icon::render(
+            &IconSpec {
+                badge: s.badge.clone(),
+                situation: s.situation,
+                partial: s.partial,
+                heights: s.heights,
+                light: false,
+            },
+            32,
+        );
+        self.detail.open(s, badge_icon);
+        self.shared.detail_open.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::Refresh);
+    }
+
+    fn copy_summary(&self) {
+        if let Ok(s) = self.shared.snapshot.lock() {
+            util::set_clipboard_text(self.hwnd, &s.summary);
+        }
+    }
+
+    fn set_priority(&self, p: SourcePriority) {
+        if let Ok(mut cur) = self.shared.priority.lock() {
+            *cur = p;
+        }
+        // Persiste dans config.toml (le collecteur la relira).
+        let (mut cfg, _) = config::load_or_create(&self.config_path);
+        cfg.ui.source_priority = p;
+        let _ = config::save(&self.config_path, &cfg);
+        let _ = self.tx.send(Cmd::Refresh);
+    }
+
+    fn on_command(&mut self, id: usize) {
+        match id {
+            ID_DETAILS => self.toggle_detail(),
+            ID_COPY => self.copy_summary(),
+            ID_REFRESH => {
+                let _ = self.tx.send(Cmd::Refresh);
+            }
+            ID_PRIO_AUTO => self.set_priority(SourcePriority::Auto),
+            ID_PRIO_VLC => self.set_priority(SourcePriority::Vlc),
+            ID_PRIO_WIN => self.set_priority(SourcePriority::Windows),
+            ID_SETTINGS => unsafe {
+                let _ = config::load_or_create(&self.config_path);
+                let path = HSTRING::from(self.config_path.as_os_str());
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("notepad.exe"),
+                    &path,
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            },
+            ID_SOUND => unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-settings:sound"),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            },
+            ID_AUTOSTART => {
+                util::set_autostart(!util::autostart_enabled());
+            }
+            ID_QUIT => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Menu contextuel. Appelé hors de tout emprunt de `APP` : `TrackPopupMenu`
+/// et `MessageBoxW` font tourner leur propre boucle de messages, et les mises
+/// à jour de l'icône doivent continuer pendant ce temps.
+fn show_menu() {
+    let Some((hwnd, header, prio)) = with_app(|a| {
+        let header = a
+            .shared
+            .snapshot
+            .lock()
+            .map(|s| s.menu_header.clone())
+            .unwrap_or_default();
+        let prio = a.shared.priority.lock().map(|p| *p).unwrap_or_default();
+        (a.hwnd, header, prio)
+    }) else {
+        return;
+    };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+            let t = wide(text);
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
+        };
+        add(MF_STRING | MF_GRAYED, 0, &header);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(MF_STRING, ID_DETAILS, "Afficher les détails\tclic gauche");
+        add(MF_STRING, ID_COPY, "Copier le résumé");
+        add(MF_STRING, ID_REFRESH, "Rafraîchir maintenant");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        if let Ok(sub) = CreatePopupMenu() {
+            let item = |id: usize, text: &str, on: bool| {
+                let t = wide(text);
+                let f = if on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(sub, f, id, PCWSTR(t.as_ptr()));
+            };
+            item(ID_PRIO_AUTO, "Automatique", prio == SourcePriority::Auto);
+            item(ID_PRIO_VLC, "VLC", prio == SourcePriority::Vlc);
+            item(
+                ID_PRIO_WIN,
+                "Windows seulement",
+                prio == SourcePriority::Windows,
+            );
+            let t = wide("Source prioritaire");
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(MF_STRING, ID_SETTINGS, "Paramètres… (config.toml)");
+        add(MF_STRING, ID_SOUND, "Paramètres son de Windows");
+        let auto = if util::autostart_enabled() {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        add(auto, ID_AUTOSTART, "Lancer au démarrage");
+        add(MF_STRING, ID_ABOUT, "À propos et mentions légales");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(MF_STRING, ID_QUIT, "Quitter");
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Sans ça, le menu ne se ferme pas quand on clique ailleurs.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        let id = cmd.0 as usize;
+        if id == ID_ABOUT {
+            let text = wide(&about_text());
+            MessageBoxW(
+                Some(hwnd),
+                PCWSTR(text.as_ptr()),
+                w!("À propos d'AudioPulse Tray"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        } else if id != 0 {
+            with_app(|a| a.on_command(id));
+        }
+    }
+}
+
+fn about_text() -> String {
+    format!(
+        "AudioPulse Tray {}\n\
+         Ce que joue l'app, ce que fait Windows, ce qui sort vers les enceintes.\n\n\
+         Licence MIT · https://github.com/RynuX/audiopulse-tray\n\n\
+         Mentions légales\n\
+         Dolby, Dolby Atmos, Dolby Digital, Dolby Digital Plus et Dolby TrueHD sont des marques de Dolby Laboratories. \
+         DTS et DTS-HD sont des marques de DTS, Inc. (Xperi). VLC est une marque de VideoLAN. \
+         Ces noms servent uniquement à décrire le format détecté. AudioPulse Tray n'est ni affilié, \
+         ni approuvé, ni certifié par ces sociétés.",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_LBUTTONUP => {
+                    with_app(|a| a.toggle_detail());
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_SNAPSHOT => {
+            with_app(|a| a.on_snapshot());
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_DPICHANGED => {
+            // Thème clair/sombre ou échelle changés : redessiner l'icône.
+            with_app(|a| {
+                a.icon_spec = None;
+                a.on_snapshot();
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => {
+            let tc = with_app(|a| a.taskbar_created).unwrap_or(0);
+            if tc != 0 && msg == tc {
+                with_app(|a| a.add_tray_icon());
+                return LRESULT(0);
+            }
+            if msg == detail::WM_DETAIL_CLOSED {
+                with_app(|a| a.shared.detail_open.store(false, Ordering::Relaxed));
+                return LRESULT(0);
+            }
+            if msg == detail::WM_DETAIL_COPY {
+                with_app(|a| a.copy_summary());
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread de collecte
+// ---------------------------------------------------------------------------
+
+fn collector(
+    hwnd_raw: isize,
+    shared: Arc<Shared>,
+    rx: Receiver<Cmd>,
+    path: PathBuf,
+    mut cfg: Config,
+) {
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let mut wasapi = Wasapi::new().ok();
+    let mut cfg_mtime = config::modified(&path);
+    let mut cfg_error: Option<String> = None;
+    let mut next_full = Instant::now();
+    let mut last_sound = Instant::now();
+
+    loop {
+        let detail_open = shared.detail_open.load(Ordering::Relaxed);
+        let silent_long = last_sound.elapsed() > Duration::from_secs(cfg.ui.silence_after_s);
+        // Veille : on échantillonne moins souvent quand rien ne joue.
+        let sample_every = if detail_open {
+            Duration::from_millis(50)
+        } else if silent_long {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_millis(100)
+        };
+
+        if let Some(w) = wasapi.as_mut() {
+            w.sample();
+        }
+
+        if Instant::now() >= next_full {
+            // Config modifiée à la main ? On la relit.
+            let m = config::modified(&path);
+            if m != cfg_mtime {
+                cfg_mtime = m;
+                let (c, err) = config::load_or_create(&path);
+                cfg = c;
+                cfg_error = err;
+                if let Ok(mut p) = shared.priority.lock() {
+                    *p = cfg.ui.source_priority;
+                }
+            }
+            if let Ok(p) = shared.priority.lock() {
+                cfg.ui.source_priority = *p;
+            }
+
+            if wasapi.is_none() {
+                wasapi = Wasapi::new().ok();
+            }
+            let win = match wasapi.as_mut() {
+                Some(w) => {
+                    w.refresh_device();
+                    w.refresh_sessions();
+                    let (peaks, apps) = w.take_peaks();
+                    WindowsAudio {
+                        device_name: w.device_name.clone(),
+                        device_id: w.device_id.clone(),
+                        mix: w.mix.clone(),
+                        peaks,
+                        apps,
+                        error: w.error.clone(),
+                    }
+                }
+                None => WindowsAudio {
+                    error: Some("WASAPI indisponible".into()),
+                    ..Default::default()
+                },
+            };
+            if win.peaks.iter().any(|p| *p > analysis::ACTIVE_THRESHOLD) {
+                last_sound = Instant::now();
+            }
+
+            let vlc = probe_vlc(&cfg);
+            let mut snap = analysis::analyze(&Inputs {
+                cfg: &cfg,
+                vlc: &vlc,
+                win: &win,
+                silent_for: last_sound.elapsed(),
+            });
+            if let Some(e) = &cfg_error {
+                snap.warnings.push((e.clone(), crate::model::Tone::Warn));
+            }
+            if let Ok(mut s) = shared.snapshot.lock() {
+                *s = snap;
+            }
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_SNAPSHOT, WPARAM(0), LPARAM(0));
+            }
+            let interval = if detail_open {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(cfg.poll_interval_ms)
+            };
+            next_full = Instant::now() + interval;
+        }
+
+        match rx.recv_timeout(sample_every) {
+            Ok(Cmd::Refresh) => next_full = Instant::now(),
+            Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    drop(wasapi);
+    unsafe { CoUninitialize() };
+}
+
+fn probe_vlc(cfg: &Config) -> VlcProbe {
+    if !cfg.vlc.enabled || cfg.ui.source_priority == SourcePriority::Windows {
+        return VlcProbe::Disabled;
+    }
+    // Pas de requête HTTP si VLC ne tourne pas : rien à payer au repos.
+    if !process::is_running("vlc") {
+        return VlcProbe::NotRunning;
+    }
+    match vlc::fetch(
+        &cfg.vlc.url,
+        &cfg.vlc.password,
+        Duration::from_millis(cfg.vlc.timeout_ms),
+    ) {
+        Ok(s) => VlcProbe::Ok(s),
+        Err(e) => VlcProbe::Err(e),
+    }
+}
