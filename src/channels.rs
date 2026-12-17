@@ -176,18 +176,20 @@ pub struct MapRow {
 
 /// Où part un canal source absent de la sortie lors d'un downmix.
 fn merge_target(bit: u32, out: u32) -> String {
-    let pick = |cands: &[u32]| -> Option<String> {
-        let names: Vec<&str> = cands
-            .iter()
-            .filter(|c| out & **c != 0)
-            .map(|c| short_name(*c))
-            .collect();
-        if names.is_empty() {
-            None
-        } else {
-            Some(names.join("+"))
-        }
-    };
+    let t = merge_targets(bit, out);
+    if t.is_empty() {
+        "?".into()
+    } else {
+        t.iter()
+            .map(|b| short_name(*b))
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
+/// Canaux de sortie qui reçoivent un canal source absent (downmix).
+pub fn merge_targets(bit: u32, out: u32) -> Vec<u32> {
+    let pair = || -> Vec<u32> { [FL, FR].into_iter().filter(|c| out & c != 0).collect() };
     let left = matches!(bit, BL | SL | FLC | 0x1000 | 0x8000);
     let right = matches!(bit, BR | SR | FRC | 0x4000 | 0x20000);
     let cands: &[u32] = if left {
@@ -199,16 +201,16 @@ fn merge_target(bit: u32, out: u32) -> String {
     } else {
         &[FL, FR]
     };
-    // Premier candidat présent, sauf pour le centre qui se répartit G+D.
+    // Le centre se répartit sur la paire avant quand il n'a pas d'enceinte.
     if (bit == FC || bit == 0x2000) && out & FC == 0 {
-        return pick(&[FL, FR]).unwrap_or_else(|| "?".into());
+        return pair();
     }
     for c in cands {
         if out & c != 0 && *c != bit {
-            return short_name(*c).to_string();
+            return vec![*c];
         }
     }
-    pick(&[FL, FR]).unwrap_or_else(|| "?".into())
+    pair()
 }
 
 /// Associe les canaux Windows aux enceintes déclarées. Renvoie, pour chaque

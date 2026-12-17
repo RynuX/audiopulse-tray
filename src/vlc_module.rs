@@ -1,0 +1,345 @@
+//! Module VLC : un petit script Lua (interface « luaintf ») que VLC fait
+//! tourner et qui écrit la piste audio réellement choisie dans un fichier
+//! local. Remplace l'interface web : pas de port ouvert, pas de mot de passe.
+//!
+//! * `assets/audiopulse.lua` est copié dans `%APPDATA%\vlc\lua\intf\` ;
+//! * `vlcrc` reçoit `extraintf=…:luaintf` et `lua-intf=audiopulse` ;
+//! * le script écrit `%APPDATA%\AudioPulseTray\vlc-now.json` toutes les ~2 s.
+
+use crate::model::{PlayState, PlayerStatus};
+use crate::vlc;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub const SCRIPT: &str = include_str!("../assets/audiopulse.lua");
+const INTF_NAME: &str = "audiopulse";
+/// Au-delà, le fichier est considéré comme abandonné (VLC fermé brutalement,
+/// module retiré).
+pub const STALE_AFTER: Duration = Duration::from_secs(8);
+
+fn appdata() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+}
+
+pub fn now_file() -> Option<PathBuf> {
+    appdata().map(|a| a.join("AudioPulseTray").join("vlc-now.json"))
+}
+
+fn script_path() -> Option<PathBuf> {
+    appdata().map(|a| {
+        a.join("vlc")
+            .join("lua")
+            .join("intf")
+            .join(format!("{INTF_NAME}.lua"))
+    })
+}
+
+fn vlcrc_path() -> Option<PathBuf> {
+    appdata().map(|a| a.join("vlc").join("vlcrc"))
+}
+
+/// Lit l'état écrit par le module, s'il est récent.
+pub fn read_now() -> Option<Result<PlayerStatus, String>> {
+    let path = now_file()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .unwrap_or_default();
+    if age > STALE_AFTER {
+        return None;
+    }
+    let body = std::fs::read_to_string(&path).ok()?;
+    Some(parse_now(&body))
+}
+
+/// Transforme le fichier du module en état de lecteur, avec la piste choisie.
+pub fn parse_now(json: &str) -> Result<PlayerStatus, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let mut st = vlc::parse_status(json)?;
+    st.via = "module VLC".into();
+    st.track_note = None;
+    if st.state == PlayState::Stopped {
+        st.audio.clear();
+        return Ok(st);
+    }
+    let index = v
+        .get("selected_index")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let es = v.get("audio_es").and_then(Value::as_i64).unwrap_or(0);
+    let label = v
+        .get("selected_label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let total = st.audio.len();
+    if es < 0 {
+        st.audio.clear();
+        st.track_note = Some("Piste audio désactivée dans VLC".into());
+        return Ok(st);
+    }
+    if index >= 0 && (index as usize) < total {
+        let mut chosen = st.audio.swap_remove(index as usize);
+        if chosen.language.is_none() && !label.is_empty() {
+            chosen.language = Some(label.clone());
+        }
+        st.audio = vec![chosen];
+        if total > 1 {
+            st.track_note = Some(format!("piste {} sur {total} choisie dans VLC", index + 1));
+        }
+    } else if total > 1 {
+        st.track_note = Some(format!(
+            "{total} pistes audio, piste active non reconnue : la 1re est affichée"
+        ));
+    }
+    Ok(st)
+}
+
+// ---------------------------------------------------------------------------
+// Installation
+// ---------------------------------------------------------------------------
+
+/// Le module est-il en place (script présent et activé dans vlcrc) ?
+pub fn installed() -> bool {
+    let (Some(script), Some(rc)) = (script_path(), vlcrc_path()) else {
+        return false;
+    };
+    script.exists()
+        && std::fs::read(&rc)
+            .map(|b| is_enabled(&String::from_utf8_lossy(&b)))
+            .unwrap_or(false)
+}
+
+pub fn install() -> Result<(), String> {
+    let script = script_path().ok_or("APPDATA introuvable")?;
+    let rc = vlcrc_path().ok_or("APPDATA introuvable")?;
+    if let Some(dir) = script.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&script, SCRIPT).map_err(|e| format!("{}: {e}", script.display()))?;
+    edit_vlcrc(&rc, true)
+}
+
+pub fn uninstall() -> Result<(), String> {
+    let rc = vlcrc_path().ok_or("APPDATA introuvable")?;
+    if rc.exists() {
+        edit_vlcrc(&rc, false)?;
+    }
+    if let Some(script) = script_path() {
+        let _ = std::fs::remove_file(script);
+    }
+    if let Some(f) = now_file() {
+        let _ = std::fs::remove_file(f);
+    }
+    Ok(())
+}
+
+fn edit_vlcrc(rc: &Path, enable: bool) -> Result<(), String> {
+    let old = match std::fs::read(rc) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", rc.display())),
+    };
+    let new = patch_vlcrc(&old, enable);
+    if new == old {
+        return Ok(());
+    }
+    if !old.is_empty() {
+        // Copie de sécurité, une seule fois.
+        let backup = rc.with_file_name("vlcrc.avant-audiopulse");
+        if !backup.exists() {
+            let _ = std::fs::write(&backup, old.as_bytes());
+        }
+    }
+    if let Some(dir) = rc.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(rc, new).map_err(|e| format!("{}: {e}", rc.display()))
+}
+
+fn key_value(line: &str) -> Option<(&str, &str, bool)> {
+    let t = line.trim_start_matches('\u{feff}').trim();
+    let (commented, t) = match t.strip_prefix('#') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, t),
+    };
+    let (k, v) = t.split_once('=')?;
+    let k = k.trim();
+    if k.is_empty() || k.contains(' ') {
+        return None;
+    }
+    Some((k, v.trim(), commented))
+}
+
+pub fn is_enabled(rc: &str) -> bool {
+    let mut extra = false;
+    let mut intf = false;
+    for line in rc.lines() {
+        if let Some((k, v, false)) = key_value(line) {
+            match k {
+                "extraintf" => extra = v.split(':').any(|m| m.trim() == "luaintf"),
+                "lua-intf" => intf = v == INTF_NAME,
+                _ => {}
+            }
+        }
+    }
+    extra && intf
+}
+
+/// Active ou retire le module dans le texte de `vlcrc`. VLC ignore les
+/// sections pour retrouver une option : on modifie la ligne existante
+/// (commentée ou non) et on ajoute à la fin ce qui manque.
+pub fn patch_vlcrc(rc: &str, enable: bool) -> String {
+    let crlf = rc.contains("\r\n");
+    let mut lines: Vec<String> = rc.lines().map(str::to_string).collect();
+    let mut seen_extra = false;
+    let mut seen_intf = false;
+    for line in lines.iter_mut() {
+        let bom = line.starts_with('\u{feff}');
+        let Some((k, v, commented)) = key_value(line) else {
+            continue;
+        };
+        let prefix = if bom { "\u{feff}" } else { "" };
+        match k {
+            "extraintf" => {
+                if seen_extra {
+                    if !commented {
+                        *line = format!("#{}", line.trim_start_matches('\u{feff}'));
+                    }
+                    continue;
+                }
+                seen_extra = true;
+                let mut mods: Vec<String> = if commented {
+                    Vec::new()
+                } else {
+                    v.split(':')
+                        .map(|m| m.trim().to_string())
+                        .filter(|m| !m.is_empty())
+                        .collect()
+                };
+                mods.retain(|m| m != "luaintf");
+                if enable {
+                    mods.push("luaintf".into());
+                }
+                *line = if mods.is_empty() {
+                    format!("{prefix}#extraintf=")
+                } else {
+                    format!("{prefix}extraintf={}", mods.join(":"))
+                };
+            }
+            "lua-intf" => {
+                if seen_intf {
+                    if !commented {
+                        *line = format!("#{}", line.trim_start_matches('\u{feff}'));
+                    }
+                    continue;
+                }
+                seen_intf = true;
+                if enable {
+                    *line = format!("{prefix}lua-intf={INTF_NAME}");
+                } else if !commented && v == INTF_NAME {
+                    *line = format!("{prefix}#lua-intf=dummy");
+                }
+            }
+            _ => {}
+        }
+    }
+    if enable {
+        if !seen_extra {
+            lines.push("extraintf=luaintf".into());
+        }
+        if !seen_intf {
+            lines.push(format!("lua-intf={INTF_NAME}"));
+        }
+    }
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let mut out = lines.join(nl);
+    if !out.is_empty() {
+        out.push_str(nl);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channels::{MASK_5_1, MASK_7_1, MASK_STEREO};
+    use crate::model::Codec;
+
+    const NOW: &str = r#"{"state":"playing","audio_es":3,"selected_index":1,"selected_label":"Piste 2 - [Anglais]",
+      "information":{"category":{
+        "meta":{"filename":"film.mkv"},
+        "Flux 0":{"Type":"Vidéo","Codec":"H264 - MPEG-4 AVC (part 10) (h264)"},
+        "Flux 1":{"Type":"Audio","Codec":"A52 Audio (aka AC3) (a52 )","Canaux":"Stéréo","Débit d'échantillonnage":"48000 Hz","Langue":"Français"},
+        "Flux 2":{"Type":"Audio","Codec":"DTS Audio (dts )","Canaux":"3F2M2R/LFE","Débit d'échantillonnage":"48000 Hz","Langue":"Anglais"},
+        "Flux 3":{"Type":"Audio","Codec":"A52 Audio (aka AC3) (a52 )","Canaux":"3F2R/LFE","Débit d'échantillonnage":"48000 Hz"}
+      }}}"#;
+
+    #[test]
+    fn picks_selected_track_not_first() {
+        let s = parse_now(NOW).unwrap();
+        assert_eq!(s.via, "module VLC");
+        assert_eq!(s.state, PlayState::Playing);
+        assert_eq!(s.audio.len(), 1);
+        assert_eq!(s.audio[0].codec, Codec::Dts);
+        assert_eq!(
+            s.audio[0].channel_mask.map(|m| m.count_ones()),
+            Some(MASK_7_1.count_ones())
+        );
+        assert_eq!(
+            s.track_note.as_deref(),
+            Some("piste 2 sur 3 choisie dans VLC")
+        );
+    }
+
+    #[test]
+    fn disabled_audio() {
+        let j = NOW.replace("\"audio_es\":3", "\"audio_es\":-1");
+        let s = parse_now(&j).unwrap();
+        assert!(s.audio.is_empty());
+    }
+
+    #[test]
+    fn stopped() {
+        let s = parse_now(r#"{"state":"stopped"}"#).unwrap();
+        assert_eq!(s.state, PlayState::Stopped);
+        assert!(s.audio.is_empty());
+        let _ = (MASK_5_1, MASK_STEREO);
+    }
+
+    #[test]
+    fn patch_default_vlcrc() {
+        let rc =
+            "\u{feff}###\r\n[core]\r\n#extraintf=\r\n#volume=256\r\n[lua]\r\n#lua-intf=dummy\r\n";
+        let p = patch_vlcrc(rc, true);
+        assert!(p.contains("\r\nextraintf=luaintf\r\n"), "{p}");
+        assert!(p.contains("\r\nlua-intf=audiopulse\r\n"), "{p}");
+        assert!(p.starts_with('\u{feff}'));
+        assert!(is_enabled(&p));
+        let back = patch_vlcrc(&p, false);
+        assert!(!is_enabled(&back));
+        assert!(back.contains("#extraintf="));
+        assert!(back.contains("#lua-intf=dummy"));
+    }
+
+    #[test]
+    fn patch_keeps_other_interfaces() {
+        let rc = "extraintf=http:luaintf\nlua-intf=dummy\n";
+        let p = patch_vlcrc(rc, true);
+        assert!(p.contains("extraintf=http:luaintf\n"), "{p}");
+        assert!(p.contains("lua-intf=audiopulse"));
+        let back = patch_vlcrc(&p, false);
+        assert!(back.contains("extraintf=http\n"), "{back}");
+    }
+
+    #[test]
+    fn patch_empty_file() {
+        let p = patch_vlcrc("", true);
+        assert_eq!(p, "extraintf=luaintf\nlua-intf=audiopulse\n");
+        assert!(is_enabled(&p));
+    }
+}

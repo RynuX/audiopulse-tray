@@ -25,6 +25,8 @@ struct Session {
     name: String,
     meter: IAudioMeterInformation,
     peak: f32,
+    /// Pic par canal (ordre du mixeur) depuis le dernier `take_peaks`.
+    chan: Vec<f32>,
 }
 
 pub struct Wasapi {
@@ -153,17 +155,24 @@ impl Wasapi {
             } else {
                 process::exe_name(pid).unwrap_or_else(|| format!("PID {pid}"))
             };
-            let peak = self
+            let prev = self
                 .sessions
                 .iter()
-                .find(|s| s.pid == pid && s.name == name)
-                .map(|s| s.peak)
-                .unwrap_or(0.0);
+                .find(|s| s.pid == pid && s.name == name);
+            let peak = prev.map(|s| s.peak).unwrap_or(0.0);
+            // Le vumètre d'une session suit le format du mixeur : un niveau
+            // par canal de sortie, pour cette appli seulement.
+            let n = unsafe { meter.GetMeteringChannelCount() }.unwrap_or(0) as usize;
+            let chan = match prev {
+                Some(p) if p.chan.len() == n => p.chan.clone(),
+                _ => vec![0.0; n],
+            };
             fresh.push(Session {
                 pid,
                 name,
                 meter,
                 peak,
+                chan,
             });
         }
         self.sessions = fresh;
@@ -192,6 +201,14 @@ impl Wasapi {
             if let Ok(p) = unsafe { s.meter.GetPeakValue() } {
                 s.peak = s.peak.max(p);
             }
+            if !s.chan.is_empty() {
+                let mut buf = vec![0.0f32; s.chan.len()];
+                if unsafe { s.meter.GetChannelsPeakValues(&mut buf) }.is_ok() {
+                    for (a, v) in s.chan.iter_mut().zip(buf) {
+                        *a = a.max(v);
+                    }
+                }
+            }
         }
     }
 
@@ -203,14 +220,25 @@ impl Wasapi {
         let mut apps: Vec<AppActivity> = Vec::new();
         for s in &mut self.sessions {
             match apps.iter_mut().find(|a| a.name == s.name) {
-                Some(a) => a.peak = a.peak.max(s.peak),
+                Some(a) => {
+                    a.peak = a.peak.max(s.peak);
+                    if a.channels.len() == s.chan.len() {
+                        for (x, v) in a.channels.iter_mut().zip(&s.chan) {
+                            *x = x.max(*v);
+                        }
+                    } else if a.channels.is_empty() {
+                        a.channels = s.chan.clone();
+                    }
+                }
                 None => apps.push(AppActivity {
                     name: s.name.clone(),
                     pid: s.pid,
                     peak: s.peak,
+                    channels: s.chan.clone(),
                 }),
             }
             s.peak = 0.0;
+            s.chan.fill(0.0);
         }
         (peaks, apps)
     }
