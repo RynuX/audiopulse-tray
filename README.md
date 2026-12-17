@@ -3,7 +3,8 @@
 Petit moniteur audio pour la zone de notification de Windows 10/11, écrit en Rust.
 Il montre le trajet du son en trois étapes :
 
-1. **Ce que joue l'app** : codec, canaux et fréquence, quand le lecteur les expose (VLC, MPC-HC, MPC-BE).
+1. **Ce que joue l'app** : les canaux qu'elle remplit réellement (mesurés pour chaque appli), et pour
+   VLC, MPC-HC et MPC-BE le codec, les canaux et la fréquence de la piste.
 2. **Ce que fait Windows** : format du mixeur, canaux, niveau réel de chaque canal.
 3. **Ce qui sort** : périphérique de sortie et, si tu la déclares, ton installation réelle d'enceintes.
 
@@ -18,13 +19,30 @@ Dernière version : [audiopulse-tray.exe](https://github.com/RynuX/audiopulse-tr
 (toutes les versions : [Releases](https://github.com/RynuX/audiopulse-tray/releases)).
 L'exe n'est pas signé : SmartScreen demande « Informations complémentaires › Exécuter quand même ».
 
+Ensuite, plus besoin de retélécharger : AudioPulse regarde une fois par jour s'il existe une nouvelle
+version et propose **Mettre à jour vers vX** dans son menu. Un clic télécharge la version depuis
+GitHub, remplace l'exe au même endroit et relance l'appli. Lancer un autre exe d'AudioPulse pendant
+qu'il tourne ferme l'ancien et prend sa place.
+
 ## Utilisation
 
 | Action | Effet |
 | --- | --- |
 | Survol de l'icône | Résumé en 3 ou 4 lignes |
 | Clic gauche | Fenêtre de détail : se déplace en glissant l'en-tête, Échap ferme, Ctrl+C copie, P épingle |
-| Clic droit | Menu : détails, copier le résumé (avec l'historique), source prioritaire (auto, VLC, MPC, Windows), paramètres, lancer au démarrage, quitter |
+| Clic droit | Menu : détails, copier le résumé (avec l'historique), source prioritaire (auto, VLC, MPC, Windows), paramètres, lancer au démarrage, module VLC, mise à jour, quitter |
+
+### Le plan des canaux
+
+La fenêtre de détail dessine les canaux à leur place autour de toi, pour l'appli suivie (le lecteur,
+sinon l'appli la plus forte) :
+
+- **plein** : le canal porte du son (plus il est clair, plus il est fort) ;
+- **vide** : le canal existe mais l'appli n'y envoie rien (stéréo sur une sortie 5.1, par exemple) ;
+- **pointillé orange et flèche** : canal de la source sans canal de sortie, mélangé dans celui que
+  pointe la flèche (7.1 lu en 5.1 : les latérales vont dans les arrières) ;
+- **bleu** : canal rempli alors que la source ne l'a pas (upmix) ;
+- **rouge ✕** : canal qui porte du son sans enceinte déclarée derrière.
 
 ### L'icône
 
@@ -48,7 +66,7 @@ Il est relu automatiquement à chaque enregistrement.
 
 - `speakers = "5.1"` : ton installation réelle. Indispensable pour détecter le son envoyé dans le vide,
   car Windows ne sait pas combien d'enceintes sont branchées derrière un ampli.
-- `[vlc] password` : **obligatoire**. VLC refuse de démarrer son interface web sans mot de passe.
+- `[update] check = false` pour ne pas vérifier les mises à jour (une requête par jour vers api.github.com).
 - `[ui] notifications = false` pour couper les notifications (elles respectent le mode Ne pas déranger).
 
 ### Activer l'interface web de MPC-HC / MPC-BE
@@ -57,23 +75,32 @@ Options › Lecteur › Interface Web : cocher **Écouter sur le port** (13579 p
 L'interface web de MPC ne donne pas le codec : AudioPulse lit l'en-tête du fichier en cours
 (MKV/WebM et MP4/MOV), une seule fois par fichier. `[mpc] read_files = false` pour s'en passer.
 
-### Activer l'interface web de VLC
+### VLC : le module
 
-Outils › Préférences › Tout afficher › Interface › Interfaces principales : cocher **Web**.
-Puis Interfaces principales › Lua : définir un mot de passe, le recopier dans `config.toml`, redémarrer VLC.
+Clic droit sur l'icône › **Installer le module VLC** (VLC fermé). Un petit script Lua est copié dans
+`%APPDATA%\vlc\lua\intf\audiopulse.lua` et deux lignes sont ajoutées à la configuration de VLC
+(`extraintf=luaintf`, `lua-intf=audiopulse` ; copie de sécurité dans `vlcrc.avant-audiopulse`).
+VLC écrit alors toutes les 2 secondes, dans `%APPDATA%\AudioPulseTray\vlc-now.json`, la piste audio
+**réellement choisie** : rien ne passe par le réseau, pas de mot de passe. Le même menu le retire.
+
+L'interface web de VLC reste possible en secours : elle n'est utilisée que si `[vlc] password` est
+renseigné, et elle ne dit pas quelle piste est active.
 
 ## Limites connues (honnêtes)
 
 - Windows ne publie pas le format dans lequel une application lui envoie le son. Sans lecteur
   compatible (jeux, navigateurs, Spotify…), on voit le format du mixeur et les canaux qui portent du son,
   pas le codec d'origine.
-- VLC 3 ne dit pas quelle piste audio est active : s'il y en a plusieurs, la première est affichée.
-  MPC non plus : c'est la piste « par défaut » du fichier qui est affichée.
+- Sans le module VLC, la piste exacte de VLC est inconnue. MPC ne dit pas non plus quelle piste est
+  active : c'est la piste « par défaut » du fichier qui est affichée.
+- Les canaux mesurés pour une appli sont ceux du mixeur Windows : un 7.1 lu sur un mixeur 5.1 apparaît
+  en 5.1 (c'est la fusion qu'on veut voir), mais le nombre de canaux de la source vient du lecteur.
 - Dans un MKV, DTS-HD MA et TrueHD Atmos ne se distinguent pas toujours de leur cœur (DTS, TrueHD)
   sans décoder le flux : le nom affiché peut être le plus générique des deux.
 - Le bitstream est **déduit** (format Dolby/DTS en lecture et aucun son dans le mixeur), pas mesuré.
 - Un upmix fait par l'ampli (Dolby Surround, Neural:X) est invisible depuis Windows.
-- Les niveaux par canal sont ceux de la sortie, toutes applis confondues.
+- Les barres « Niveau par canal » sont celles de la sortie, toutes applis confondues ; le plan, lui,
+  montre l'appli suivie seule.
 
 ## Compiler
 

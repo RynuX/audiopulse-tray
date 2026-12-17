@@ -168,6 +168,9 @@ pub struct AppActivity {
     pub pid: u32,
     /// Pic récent, 0..1.
     pub peak: f32,
+    /// Pic récent par canal du mixeur (ordre du masque Windows) : ce que
+    /// cette appli remplit réellement. Vide si Windows ne le donne pas.
+    pub channels: Vec<f32>,
 }
 
 /// Ce que Windows rapporte (collecteur WASAPI).
@@ -206,6 +209,31 @@ pub enum Tone {
     Info,
 }
 
+/// État d'un canal sur le plan de la pièce.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TileKind {
+    /// Canal présent et qui porte du son.
+    Active,
+    /// Présent dans la sortie mais muet pour cette appli.
+    Off,
+    /// Actif alors que la source ne l'a pas : upmix.
+    Upmix,
+    /// Canal de la source sans canal de sortie : mélangé dans ces canaux.
+    Merged(Vec<u32>),
+    /// Porte du son mais aucune enceinte déclarée ne lui correspond.
+    Void,
+}
+
+/// Un canal dessiné sur le plan de la pièce.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomTile {
+    /// Position (bit `dwChannelMask`).
+    pub bit: u32,
+    /// Niveau récent 0..1 (0 pour un canal fusionné).
+    pub level: f32,
+    pub kind: TileKind,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meter {
     pub name: &'static str,
@@ -225,6 +253,10 @@ pub struct Snapshot {
     pub status_line: String,
     pub stages: Vec<Stage>,
     pub map: Vec<MapRow>,
+    /// Plan de la pièce : les canaux de l'appli suivie, fusions et upmix compris.
+    pub room: Vec<RoomTile>,
+    /// Titre du plan (« Canaux de vlc.exe ») et légende à droite (« source 7.1 → Windows 5.1 »).
+    pub room_title: (String, String),
     pub declared_label: Option<String>,
     pub meters: Vec<Meter>,
     pub warnings: Vec<(String, Tone)>,
@@ -264,6 +296,8 @@ impl Snapshot {
             status_line: msg.into(),
             stages: Vec::new(),
             map: Vec::new(),
+            room: Vec::new(),
+            room_title: (String::new(), String::new()),
             declared_label: None,
             meters: Vec::new(),
             warnings: Vec::new(),

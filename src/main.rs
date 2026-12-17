@@ -12,7 +12,9 @@ mod history;
 mod media;
 mod model;
 mod mpc;
+mod update;
 mod vlc;
+mod vlc_module;
 
 #[cfg(windows)]
 mod win;

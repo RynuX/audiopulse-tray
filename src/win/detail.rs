@@ -5,8 +5,8 @@
 //! sauf si elle est épinglée (touche P). Échap ferme, Ctrl+C copie le résumé.
 
 use super::util::wide;
-use crate::channels::{self, Route};
-use crate::model::{Snapshot, Tone};
+use crate::channels;
+use crate::model::{Snapshot, TileKind, Tone};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -360,6 +360,47 @@ fn tone_bg(t: Tone) -> (COLORREF, COLORREF) {
     }
 }
 
+/// Hauteur du plan de la pièce, en px logiques.
+const ROOM_H: f32 = 190.0;
+/// Pseudo-bit pour placer l'auditeur.
+const LISTENER: u32 = 0;
+
+/// Place de chaque canal sur le plan (0..1, l'avant en haut).
+fn room_pos(bit: u32) -> (f32, f32) {
+    match bit {
+        LISTENER => (0.5, 0.56),
+        0x1 => (0.12, 0.06),     // FL
+        0x2 => (0.88, 0.06),     // FR
+        0x4 => (0.5, 0.0),       // C
+        0x8 => (0.70, 0.22),     // LFE
+        0x40 => (0.31, 0.02),    // FLC
+        0x80 => (0.69, 0.02),    // FRC
+        0x200 => (0.0, 0.56),    // SL
+        0x400 => (1.0, 0.56),    // SR
+        0x10 => (0.16, 1.0),     // BL
+        0x20 => (0.84, 1.0),     // BR
+        0x100 => (0.5, 1.0),     // BC
+        0x1000 => (0.28, 0.38),  // TFL
+        0x2000 => (0.5, 0.22),   // TFC
+        0x4000 => (0.72, 0.38),  // TFR
+        0x800 => (0.5, 0.38),    // TC
+        0x8000 => (0.28, 0.80),  // TBL
+        0x10000 => (0.5, 0.80),  // TBC
+        0x20000 => (0.72, 0.80), // TBR
+        _ => (0.5, 0.5),
+    }
+}
+
+fn blend(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| -> u8 {
+        let x = ((a.0 >> shift) & 0xff) as f32;
+        let y = ((b.0 >> shift) & 0xff) as f32;
+        (x + (y - x) * t).round() as u8
+    };
+    rgb(ch(0), ch(8), ch(16))
+}
+
 struct Fonts {
     small: HFONT,
     body: HFONT,
@@ -553,6 +594,172 @@ impl Painter {
         self.y += h + self.px(4.0);
     }
 
+    /// Dessine les canaux à leur place autour de l'auditeur.
+    fn room(&self, s: &Snapshot, left: i32, top: i32, w: i32, h: i32) {
+        let tw = self.px(46.0);
+        let th = self.px(24.0);
+        let center = |bit: u32| -> (i32, i32) {
+            let (fx, fy) = room_pos(bit);
+            let x = left + tw / 2 + 4 + ((w - tw - 8) as f32 * fx) as i32;
+            let y = top + th / 2 + 4 + ((h - th - 8) as f32 * fy) as i32;
+            (x, y)
+        };
+        // Auditeur.
+        let (lx, ly) = center(LISTENER);
+        let r = self.px(7.0);
+        self.round_rect(
+            RECT {
+                left: lx - r,
+                top: ly - r,
+                right: lx + r,
+                bottom: ly + r,
+            },
+            C_CARD,
+            Some(C_LINE),
+            7.0,
+        );
+        // Flèches de fusion d'abord, sous les tuiles.
+        let warn = tone_color(Tone::Warn);
+        for t in &s.room {
+            if let TileKind::Merged(targets) = &t.kind {
+                let from = center(t.bit);
+                for to_bit in targets {
+                    let to = center(*to_bit);
+                    self.arrow(from, to, tw, th, warn);
+                }
+            }
+        }
+        for t in &s.room {
+            let (cx, cy) = center(t.bit);
+            let rc = RECT {
+                left: cx - tw / 2,
+                top: cy - th / 2,
+                right: cx + tw / 2,
+                bottom: cy + th / 2,
+            };
+            let db = if t.level > 0.0 {
+                20.0 * t.level.log10()
+            } else {
+                -60.0
+            };
+            let frac = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+            let name = channels::short_name(t.bit);
+            let (fill, border, text, label) = match &t.kind {
+                TileKind::Active => (
+                    blend(C_CARD, C_BAR, 0.35 + 0.65 * frac),
+                    None,
+                    C_TEXT,
+                    name.to_string(),
+                ),
+                TileKind::Upmix => {
+                    let c = tone_color(Tone::Info);
+                    (
+                        blend(C_CARD, c, 0.25 + 0.5 * frac),
+                        Some(c),
+                        C_TEXT,
+                        name.to_string(),
+                    )
+                }
+                TileKind::Void => {
+                    let c = tone_color(Tone::Bad);
+                    (tone_bg(Tone::Bad).0, Some(c), c, format!("✕ {name}"))
+                }
+                TileKind::Off => (C_BG, Some(C_LINE), C_MUTED, name.to_string()),
+                TileKind::Merged(_) => (C_BG, None, warn, name.to_string()),
+            };
+            self.round_rect(rc, fill, border, 4.0);
+            if matches!(t.kind, TileKind::Merged(_)) {
+                self.dashed_rect(rc, warn);
+            }
+            self.text(
+                &label,
+                self.fonts.caps,
+                text,
+                rc.left,
+                rc.right,
+                cy - self.px(7.0),
+                DT_CENTER | DT_SINGLELINE,
+            );
+        }
+    }
+
+    fn dashed_rect(&self, r: RECT, c: COLORREF) {
+        if self.dry {
+            return;
+        }
+        unsafe {
+            let pen = CreatePen(PS_DOT, 1, c);
+            let op = SelectObject(self.dc, pen.into());
+            let ob = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
+            let _ = Rectangle(self.dc, r.left, r.top, r.right, r.bottom);
+            SelectObject(self.dc, ob);
+            SelectObject(self.dc, op);
+            let _ = DeleteObject(pen.into());
+        }
+    }
+
+    /// Flèche d'un bord de tuile à l'autre.
+    fn arrow(&self, from: (i32, i32), to: (i32, i32), tw: i32, th: i32, c: COLORREF) {
+        if self.dry {
+            return;
+        }
+        let (dx, dy) = ((to.0 - from.0) as f32, (to.1 - from.1) as f32);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1.0 {
+            return;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        // Distance du centre au bord d'une tuile dans cette direction.
+        let edge = |hw: f32, hh: f32| -> f32 {
+            let tx = if ux.abs() > 1e-3 {
+                hw / ux.abs()
+            } else {
+                f32::MAX
+            };
+            let ty = if uy.abs() > 1e-3 {
+                hh / uy.abs()
+            } else {
+                f32::MAX
+            };
+            tx.min(ty)
+        };
+        let e = edge(tw as f32 / 2.0, th as f32 / 2.0) + self.px(2.0) as f32;
+        let a = (from.0 as f32 + ux * e, from.1 as f32 + uy * e);
+        let b = (to.0 as f32 - ux * e, to.1 as f32 - uy * e);
+        let head = self.px(7.0) as f32;
+        let wing = self.px(4.0) as f32;
+        let base = (b.0 - ux * head, b.1 - uy * head);
+        let p1 = POINT {
+            x: (base.0 - uy * wing) as i32,
+            y: (base.1 + ux * wing) as i32,
+        };
+        let p2 = POINT {
+            x: (base.0 + uy * wing) as i32,
+            y: (base.1 - ux * wing) as i32,
+        };
+        unsafe {
+            let pen = CreatePen(PS_SOLID, self.px(1.5).max(1), c);
+            let brush = CreateSolidBrush(c);
+            let op = SelectObject(self.dc, pen.into());
+            let ob = SelectObject(self.dc, brush.into());
+            let _ = MoveToEx(self.dc, a.0 as i32, a.1 as i32, None);
+            let _ = LineTo(self.dc, base.0 as i32, base.1 as i32);
+            let pts = [
+                POINT {
+                    x: b.0 as i32,
+                    y: b.1 as i32,
+                },
+                p1,
+                p2,
+            ];
+            let _ = Polygon(self.dc, &pts);
+            SelectObject(self.dc, ob);
+            SelectObject(self.dc, op);
+            let _ = DeleteObject(pen.into());
+            let _ = DeleteObject(brush.into());
+        }
+    }
+
     fn paint(&mut self, snap: Option<&Snapshot>, badge: Option<HICON>, pinned: bool) {
         let pad = self.px(16.0);
         let x0 = pad;
@@ -718,122 +925,57 @@ impl Painter {
         }
         self.y += gap - self.px(8.0);
 
-        // Carte des canaux : utile dès qu'une source ou une installation est connue.
-        let show_map = !s.map.is_empty()
-            && (s.declared_label.is_some() || s.map.iter().any(|r| r.source.is_some()));
-        if show_map {
-            let right = s
-                .declared_label
-                .as_ref()
-                .map(|d| format!("INSTALLATION : {d}"))
-                .unwrap_or_default();
-            self.caps_header("CARTE DES CANAUX", &right, x0, x1);
-            let c1 = x0 + self.px(10.0);
-            let c2 = x0 + self.px(70.0);
-            let c3 = x0 + (x1 - x0) * 55 / 100;
-            let row_h = self.px(22.0);
+        // Plan de la pièce : les canaux de l'appli suivie, à leur place.
+        if !s.room.is_empty() {
+            self.caps_header(
+                &s.room_title.0.to_uppercase(),
+                &s.room_title.1.to_uppercase(),
+                x0,
+                x1,
+            );
+            let h = self.px(ROOM_H);
             let top = self.y;
-            let rows = s.map.len() as i32 + 1;
             self.round_rect(
                 RECT {
                     left: x0,
                     top,
                     right: x1,
-                    bottom: top + rows * row_h + self.px(4.0),
+                    bottom: top + h,
                 },
                 C_BG,
                 Some(C_LINE),
                 8.0,
             );
-            let mut y = top + self.px(3.0);
-            for (txt, x) in [("Source", c1), ("Windows", c2), ("Enceinte", c3)] {
-                self.text(
-                    txt,
-                    self.fonts.small,
-                    C_MUTED,
-                    x,
-                    x1,
-                    y + self.px(3.0),
-                    DT_LEFT | DT_SINGLELINE,
-                );
+            self.room(s, x0, top, x1 - x0, h);
+            self.y = top + h + self.px(6.0);
+            // Légende : seulement ce qui est à l'écran.
+            let mut legend: Vec<&str> = Vec::new();
+            let has = |f: &dyn Fn(&TileKind) -> bool| s.room.iter().any(|t| f(&t.kind));
+            if has(&|k| matches!(k, TileKind::Active)) {
+                legend.push("plein : actif");
             }
-            y += row_h;
-            for r in &s.map {
-                let src = r.source.map(channels::short_name).unwrap_or("—");
-                let (win_txt, win_c, spk_txt, spk_c) = match &r.route {
-                    Route::Merged(to) => (
-                        format!("→ fusionné dans {to}"),
-                        tone_color(Tone::Warn),
-                        "—".to_string(),
-                        C_MUTED,
-                    ),
-                    Route::Void => (
-                        r.windows
-                            .map(channels::short_name)
-                            .unwrap_or("?")
-                            .to_string(),
-                        C_TEXT2,
-                        "✕ aucune enceinte".to_string(),
-                        tone_color(Tone::Bad),
-                    ),
-                    Route::Silent => (
-                        format!(
-                            "{} (muet)",
-                            r.windows.map(channels::short_name).unwrap_or("?")
-                        ),
-                        C_MUTED,
-                        r.speaker.clone().unwrap_or_else(|| "—".into()),
-                        C_MUTED,
-                    ),
-                    Route::Ok => (
-                        r.windows
-                            .map(channels::short_name)
-                            .unwrap_or("?")
-                            .to_string(),
-                        C_TEXT2,
-                        r.speaker.clone().unwrap_or_else(|| "—".into()),
-                        C_TEXT2,
-                    ),
-                };
-                self.fill(
-                    RECT {
-                        left: x0 + self.px(1.0),
-                        top: y,
-                        right: x1 - self.px(1.0),
-                        bottom: y + self.px(1.0),
-                    },
-                    C_LINE,
-                );
-                self.text(
-                    src,
-                    self.fonts.bold,
-                    C_TEXT,
-                    c1,
-                    c2,
-                    y + self.px(3.0),
-                    DT_LEFT | DT_SINGLELINE,
-                );
-                self.text(
-                    &win_txt,
-                    self.fonts.body,
-                    win_c,
-                    c2,
-                    c3,
-                    y + self.px(3.0),
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                self.text(
-                    &spk_txt,
-                    self.fonts.body,
-                    spk_c,
-                    c3,
-                    x1 - self.px(6.0),
-                    y + self.px(3.0),
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-                y += row_h;
+            if has(&|k| matches!(k, TileKind::Off)) {
+                legend.push("vide : muet");
             }
-            self.y = y + self.px(4.0) + gap;
+            if has(&|k| matches!(k, TileKind::Merged(_))) {
+                legend.push("pointillé → fusionné dans");
+            }
+            if has(&|k| matches!(k, TileKind::Upmix)) {
+                legend.push("bleu : ajouté (upmix)");
+            }
+            if has(&|k| matches!(k, TileKind::Void)) {
+                legend.push("rouge : sans enceinte");
+            }
+            let lh = self.text(
+                &legend.join(" · "),
+                self.fonts.small,
+                C_MUTED,
+                x0,
+                x1,
+                self.y,
+                DT_LEFT | DT_WORDBREAK,
+            );
+            self.y += lh + gap;
         }
 
         // Niveaux par canal.

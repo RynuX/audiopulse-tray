@@ -1,6 +1,6 @@
 [package]
 name = "audiopulse-tray"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -11,8 +11,9 @@ repository = "https://github.com/RynuX/audiopulse-tray"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
-# HTTP minimal pour VLC (localhost) : pas de TLS, pas de dépendances lourdes.
-ureq = { version = "3", default-features = false }
+# HTTP minimal. TLS seulement pour la mise à jour (GitHub), via la pile TLS de
+# Windows (SChannel) et ses certificats racine : rien de lourd à embarquer.
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies.windows]

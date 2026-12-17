@@ -15,7 +15,9 @@ use crate::config::{self, Config, SourcePriority};
 use crate::history::Tracker;
 use crate::model::{PlayState, PlayerStatus};
 use crate::model::{Snapshot, WindowsAudio};
+use crate::update::{self, Release};
 use crate::vlc;
+use crate::vlc_module;
 use crate::{media, mpc};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -28,7 +30,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -38,6 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SNAPSHOT: u32 = WM_APP + 2;
+/// Le thread de mise à jour a fini : WPARAM = `UpdMsg`.
+const WM_UPDATE: u32 = WM_APP + 3;
 const TRAY_ID: u32 = 1;
 
 const ID_DETAILS: usize = 100;
@@ -51,6 +55,9 @@ const ID_SETTINGS: usize = 120;
 const ID_SOUND: usize = 121;
 const ID_AUTOSTART: usize = 122;
 const ID_ABOUT: usize = 123;
+const ID_VLC_MODULE: usize = 124;
+const ID_UPDATE_INSTALL: usize = 130;
+const ID_UPDATE_CHECK: usize = 131;
 const ID_QUIT: usize = 199;
 
 enum Cmd {
@@ -62,6 +69,24 @@ struct Shared {
     snapshot: Mutex<Snapshot>,
     detail_open: AtomicBool,
     priority: Mutex<SourcePriority>,
+    /// Nouvelle version disponible (vérification GitHub).
+    update: Mutex<Option<Release>>,
+    /// Dernier message du thread de mise à jour, affiché en notification.
+    update_msg: Mutex<Option<(String, String)>>,
+    updating: AtomicBool,
+}
+
+/// Ce que signale le thread de mise à jour.
+#[repr(usize)]
+enum UpdMsg {
+    /// Vérification automatique : une version est disponible.
+    Found = 1,
+    /// Vérification demandée : le résultat est dans `update_msg`.
+    Checked = 2,
+    /// Nouvel exe en place : relancer.
+    Installed = 3,
+    /// Échec : le message est dans `update_msg`.
+    Failed = 4,
 }
 
 struct App {
@@ -88,10 +113,26 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 pub fn run() {
     unsafe {
         // Une seule instance : sinon deux icônes identiques.
-        let _mutex = CreateMutexW(None, true, w!("Local\\AudioPulseTray.SingleInstance"));
+        let mutex = CreateMutexW(None, true, w!("Local\\AudioPulseTray.SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
+            // Une instance tourne déjà (souvent une version précédente) : on
+            // lui demande de se fermer et on prend sa place.
+            if let Ok(old) = FindWindowW(w!("AudioPulseTray.Hidden"), None) {
+                let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let acquired = match &mutex {
+                Ok(m) => {
+                    let r = WaitForSingleObject(*m, 8000);
+                    r == WAIT_OBJECT_0 || r == WAIT_ABANDONED
+                }
+                Err(_) => false,
+            };
+            if !acquired {
+                return;
+            }
         }
+        let _mutex = mutex;
+        std::thread::spawn(update::cleanup_old);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let config_path = config::default_path();
@@ -131,6 +172,9 @@ pub fn run() {
             snapshot: Mutex::new(Snapshot::empty(cfg_err.as_deref().unwrap_or("Démarrage…"))),
             detail_open: AtomicBool::new(false),
             priority: Mutex::new(cfg.ui.source_priority),
+            update: Mutex::new(None),
+            update_msg: Mutex::new(None),
+            updating: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel();
         let worker = {
@@ -159,6 +203,16 @@ pub fn run() {
             })
         });
         with_app(|app| app.add_tray_icon());
+        {
+            let shared = shared_of_app();
+            let path = with_app(|a| a.config_path.clone()).unwrap_or_default();
+            let hwnd_raw = hwnd.0 as isize;
+            if let Some(shared) = shared {
+                let _ = std::thread::Builder::new()
+                    .name("maj".into())
+                    .spawn(move || update_checker(hwnd_raw, shared, path));
+            }
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -180,7 +234,176 @@ pub fn run() {
     }
 }
 
+fn shared_of_app() -> Option<Arc<Shared>> {
+    with_app(|a| a.shared.clone())
+}
+
+/// Vérifie les mises à jour 20 s après le démarrage puis une fois par jour.
+fn update_checker(hwnd_raw: isize, shared: Arc<Shared>, path: PathBuf) {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    std::thread::sleep(Duration::from_secs(20));
+    let mut announced: Option<(u32, u32, u32)> = None;
+    loop {
+        let (cfg, _) = config::load_or_create(&path);
+        if cfg.update.check {
+            if let Ok(Some(rel)) = update::check() {
+                let fresh = announced != Some(rel.version);
+                announced = Some(rel.version);
+                if let Ok(mut u) = shared.update.lock() {
+                    *u = Some(rel);
+                }
+                if fresh {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_UPDATE,
+                            WPARAM(UpdMsg::Found as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(24 * 3600));
+    }
+}
+
+fn post_update(hwnd_raw: isize, shared: &Shared, kind: UpdMsg, msg: Option<(String, String)>) {
+    if let Ok(mut m) = shared.update_msg.lock() {
+        *m = msg;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut _)),
+            WM_UPDATE,
+            WPARAM(kind as usize),
+            LPARAM(0),
+        );
+    }
+}
+
 impl App {
+    fn toast(&self, title: &str, text: &str) {
+        let mut n = self.nid();
+        n.uFlags = NIF_INFO;
+        n.dwInfoFlags = NIIF_INFO;
+        copy_wide(&mut n.szInfoTitle, title);
+        copy_wide(&mut n.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
+        }
+    }
+
+    /// Vérification demandée depuis le menu.
+    fn check_update_now(&self) {
+        let shared = self.shared.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("maj".into())
+            .spawn(move || match update::check() {
+                Ok(Some(rel)) => {
+                    let label = rel.label();
+                    if let Ok(mut u) = shared.update.lock() {
+                        *u = Some(rel);
+                    }
+                    post_update(
+                        hwnd_raw,
+                        &shared,
+                        UpdMsg::Checked,
+                        Some((
+                            format!("AudioPulse {label} disponible"),
+                            "Clic droit sur l'icône › Mettre à jour.".into(),
+                        )),
+                    );
+                }
+                Ok(None) => post_update(
+                    hwnd_raw,
+                    &shared,
+                    UpdMsg::Checked,
+                    Some((
+                        "AudioPulse est à jour".into(),
+                        format!("Version {} : c'est la dernière.", env!("CARGO_PKG_VERSION")),
+                    )),
+                ),
+                Err(e) => post_update(
+                    hwnd_raw,
+                    &shared,
+                    UpdMsg::Failed,
+                    Some(("Vérification impossible".into(), e)),
+                ),
+            });
+    }
+
+    fn install_update(&self) {
+        let Some(rel) = self.shared.update.lock().ok().and_then(|u| u.clone()) else {
+            return;
+        };
+        if self.shared.updating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.toast(
+            &format!("Mise à jour vers {}", rel.label()),
+            "Téléchargement en cours…",
+        );
+        let shared = self.shared.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        let _ =
+            std::thread::Builder::new()
+                .name("maj".into())
+                .spawn(move || match update::install(&rel) {
+                    Ok(_) => post_update(hwnd_raw, &shared, UpdMsg::Installed, None),
+                    Err(e) => {
+                        shared.updating.store(false, Ordering::SeqCst);
+                        post_update(
+                            hwnd_raw,
+                            &shared,
+                            UpdMsg::Failed,
+                            Some(("Mise à jour impossible".into(), e)),
+                        )
+                    }
+                });
+    }
+
+    fn on_update_msg(&mut self, kind: usize) {
+        let msg = self
+            .shared
+            .update_msg
+            .lock()
+            .ok()
+            .and_then(|mut m| m.take());
+        match kind {
+            k if k == UpdMsg::Found as usize => {
+                if let Some(rel) = self.shared.update.lock().ok().and_then(|u| u.clone()) {
+                    self.toast(
+                        &format!("AudioPulse {} disponible", rel.label()),
+                        "Clic droit sur l'icône › Mettre à jour (un clic, relance automatique).",
+                    );
+                }
+            }
+            k if k == UpdMsg::Installed as usize => {
+                // Le nouvel exe a pris la place de l'ancien : on le lance, il
+                // prendra la relève de cette instance.
+                if let Ok(exe) = std::env::current_exe() {
+                    if std::process::Command::new(&exe).spawn().is_ok() {
+                        unsafe {
+                            let _ = DestroyWindow(self.hwnd);
+                        }
+                        return;
+                    }
+                }
+                self.toast(
+                    "Mise à jour installée",
+                    "Quitte puis relance AudioPulse pour utiliser la nouvelle version.",
+                );
+            }
+            _ => {
+                if let Some((t, m)) = msg {
+                    self.toast(&t, &m);
+                }
+            }
+        }
+    }
+
     fn icon_size(&self) -> i32 {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
         unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16)
@@ -376,6 +599,8 @@ impl App {
             ID_AUTOSTART => {
                 util::set_autostart(!util::autostart_enabled());
             }
+            ID_UPDATE_INSTALL => self.install_update(),
+            ID_UPDATE_CHECK => self.check_update_now(),
             ID_QUIT => unsafe {
                 let _ = DestroyWindow(self.hwnd);
             },
@@ -388,7 +613,7 @@ impl App {
 /// et `MessageBoxW` font tourner leur propre boucle de messages, et les mises
 /// à jour de l'icône doivent continuer pendant ce temps.
 fn show_menu() {
-    let Some((hwnd, header, prio)) = with_app(|a| {
+    let Some((hwnd, header, prio, upd, updating)) = with_app(|a| {
         let header = a
             .shared
             .snapshot
@@ -396,10 +621,13 @@ fn show_menu() {
             .map(|s| s.menu_header.clone())
             .unwrap_or_default();
         let prio = a.shared.priority.lock().map(|p| *p).unwrap_or_default();
-        (a.hwnd, header, prio)
+        let upd = a.shared.update.lock().ok().and_then(|u| u.clone());
+        let updating = a.shared.updating.load(Ordering::SeqCst);
+        (a.hwnd, header, prio, upd, updating)
     }) else {
         return;
     };
+    let vlc_installed = vlc_module::installed();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -408,6 +636,18 @@ fn show_menu() {
         };
         add(MF_STRING | MF_GRAYED, 0, &header);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        if let Some(rel) = &upd {
+            if updating {
+                add(MF_STRING | MF_GRAYED, 0, "Mise à jour en cours…");
+            } else {
+                add(
+                    MF_STRING,
+                    ID_UPDATE_INSTALL,
+                    &format!("Mettre à jour vers {}", rel.label()),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
         add(MF_STRING, ID_DETAILS, "Afficher les détails\tclic gauche");
         add(MF_STRING, ID_COPY, "Copier le résumé");
         add(MF_STRING, ID_REFRESH, "Rafraîchir maintenant");
@@ -442,6 +682,16 @@ fn show_menu() {
             MF_STRING
         };
         add(auto, ID_AUTOSTART, "Lancer au démarrage");
+        add(
+            MF_STRING,
+            ID_VLC_MODULE,
+            if vlc_installed {
+                "Retirer le module VLC"
+            } else {
+                "Installer le module VLC (piste exacte)"
+            },
+        );
+        add(MF_STRING, ID_UPDATE_CHECK, "Rechercher une mise à jour");
         add(MF_STRING, ID_ABOUT, "À propos et mentions légales");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(MF_STRING, ID_QUIT, "Quitter");
@@ -470,10 +720,57 @@ fn show_menu() {
                 w!("À propos d'AudioPulse Tray"),
                 MB_OK | MB_ICONINFORMATION,
             );
+        } else if id == ID_VLC_MODULE {
+            vlc_module_dialog(hwnd, vlc_installed);
+            with_app(|a| {
+                let _ = a.tx.send(Cmd::Refresh);
+            });
         } else if id != 0 {
             with_app(|a| a.on_command(id));
         }
     }
+}
+
+/// Installe ou retire le module VLC, en expliquant ce qui va se passer.
+/// Appelé hors de l'emprunt de `APP` (boîtes de dialogue modales).
+fn vlc_module_dialog(hwnd: HWND, installed: bool) {
+    let msgbox = |text: &str, flags: MESSAGEBOX_STYLE| -> MESSAGEBOX_RESULT {
+        let t = wide(text);
+        unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), w!("Module VLC"), flags) }
+    };
+    if process::is_running("vlc") {
+        msgbox(
+            "Ferme VLC d'abord, puis recommence.\n\nVLC réécrit sa configuration en quittant : la modifier pendant qu'il tourne ne tiendrait pas.",
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
+    if installed {
+        let r = match vlc_module::uninstall() {
+            Ok(()) => "Module retiré. VLC reprend sa configuration d'avant.".to_string(),
+            Err(e) => format!("Impossible de retirer le module : {e}"),
+        };
+        msgbox(&r, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    let ok = msgbox(
+        "Le module VLC permet de voir la piste audio réellement choisie (codec, canaux, langue), même avec 15 pistes.\n\n\
+         • Un petit script est copié dans %APPDATA%\\vlc\\lua\\intf\\audiopulse.lua.\n\
+         • Deux lignes sont ajoutées à la configuration de VLC (une copie de sécurité est gardée).\n\
+         • Rien ne passe par le réseau, aucun mot de passe.\n\n\
+         Tu pourras le retirer depuis ce même menu. Installer ?",
+        MB_OKCANCEL | MB_ICONQUESTION,
+    );
+    if ok != IDOK {
+        return;
+    }
+    let r = match vlc_module::install() {
+        Ok(()) => {
+            "Module installé. Lance VLC : la piste choisie s'affichera dans AudioPulse.".to_string()
+        }
+        Err(e) => format!("Installation impossible : {e}"),
+    };
+    msgbox(&r, MB_OK | MB_ICONINFORMATION);
 }
 
 fn about_text() -> String {
@@ -505,6 +802,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SNAPSHOT => {
             with_app(|a| a.on_snapshot());
+            LRESULT(0)
+        }
+        WM_UPDATE => {
+            with_app(|a| a.on_update_msg(wparam.0));
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_DPICHANGED => {
@@ -683,20 +984,7 @@ fn probe_players(cfg: &Config, cache: &mut MediaCache) -> Vec<PlayerProbe> {
     let mut mpc_probe = None;
     // Pas de requête HTTP si le lecteur ne tourne pas : rien à payer au repos.
     if cfg.vlc.enabled && process::is_running("vlc") {
-        vlc_probe = Some(
-            match vlc::fetch(
-                &cfg.vlc.url,
-                &cfg.vlc.password,
-                Duration::from_millis(cfg.vlc.timeout_ms),
-            ) {
-                Ok(s) => PlayerProbe::Ok(s),
-                Err(e) => PlayerProbe::Err {
-                    player: "VLC".into(),
-                    message: e.message(),
-                    hint: e.hint().into(),
-                },
-            },
-        );
+        vlc_probe = Some(probe_vlc(cfg));
     }
     if cfg.mpc.enabled {
         if let Some(exe) = process::running_name(&["mpc-hc", "mpc-be"]) {
@@ -709,6 +997,44 @@ fn probe_players(cfg: &Config, cache: &mut MediaCache) -> Vec<PlayerProbe> {
         [vlc_probe, mpc_probe]
     };
     order.into_iter().flatten().collect()
+}
+
+/// VLC : module (fichier local) d'abord, interface web seulement si un mot
+/// de passe est configuré, sinon un simple conseil.
+fn probe_vlc(cfg: &Config) -> PlayerProbe {
+    match vlc_module::read_now() {
+        Some(Ok(s)) => return PlayerProbe::Ok(s),
+        Some(Err(e)) => {
+            return PlayerProbe::Err {
+                player: "VLC".into(),
+                message: format!("module VLC illisible ({e})"),
+                hint: String::new(),
+            }
+        }
+        None => {}
+    }
+    if !cfg.vlc.password.is_empty() {
+        return match vlc::fetch(
+            &cfg.vlc.url,
+            &cfg.vlc.password,
+            Duration::from_millis(cfg.vlc.timeout_ms),
+        ) {
+            Ok(s) => PlayerProbe::Ok(s),
+            Err(e) => PlayerProbe::Err {
+                player: "VLC".into(),
+                message: e.message(),
+                hint: e.hint().into(),
+            },
+        };
+    }
+    PlayerProbe::Unknown {
+        player: "VLC".into(),
+        hint: if vlc_module::installed() {
+            "Module VLC installé : relance VLC pour l'activer".into()
+        } else {
+            "Piste exacte : clic droit › Installer le module VLC".into()
+        },
+    }
 }
 
 fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {

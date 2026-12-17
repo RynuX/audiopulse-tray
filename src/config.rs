@@ -13,6 +13,20 @@ pub struct Config {
     pub vlc: VlcConfig,
     pub mpc: MpcConfig,
     pub ui: UiConfig,
+    pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Regarder sur GitHub (une fois par jour) si une nouvelle version existe.
+    pub check: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        UpdateConfig { check: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +89,7 @@ impl Default for Config {
             vlc: VlcConfig::default(),
             mpc: MpcConfig::default(),
             ui: UiConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -85,7 +100,7 @@ impl Default for VlcConfig {
             enabled: true,
             url: "http://127.0.0.1:8080".into(),
             password: String::new(),
-            timeout_ms: 250,
+            timeout_ms: 1000,
         }
     }
 }
@@ -140,9 +155,10 @@ poll_interval_ms = {poll}
 speakers = "{speakers}"
 
 [vlc]
-# Dans VLC : Outils > Préférences > Tout afficher > Interface > Interfaces principales,
-# cocher « Web », puis Interfaces principales > Lua > mot de passe.
-# VLC refuse de démarrer son interface web sans mot de passe.
+# Recommandé : clic droit sur l'icône › « Installer le module VLC ». Il donne la
+# piste réellement choisie, sans réseau ni mot de passe.
+# L'interface web de VLC reste possible en secours : elle n'est utilisée que si
+# un mot de passe est renseigné ici (et ne dit pas quelle piste est active).
 enabled = {vlc_enabled}
 url = "{vlc_url}"
 password = "{vlc_password}"
@@ -166,6 +182,12 @@ silence_after_s = {silence}
 # Notification quand la sortie change, que des canaux sont fusionnés
 # ou envoyés sans enceinte, ou que le format de sortie baisse.
 notifications = {notif}
+
+[update]
+# Regarde une fois par jour sur GitHub si une nouvelle version existe
+# (une requête vers api.github.com, rien d'autre n'est envoyé).
+# La mise à jour elle-même ne se fait que sur ton clic, depuis le menu.
+check = {update_check}
 "#,
             poll = self.poll_interval_ms,
             speakers = esc(&self.speakers),
@@ -181,6 +203,7 @@ notifications = {notif}
             show_sr = self.ui.show_sample_rate,
             show_dev = self.ui.show_device_name,
             silence = self.ui.silence_after_s,
+            update_check = self.update.check,
         )
     }
 }

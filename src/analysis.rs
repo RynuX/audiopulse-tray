@@ -20,6 +20,12 @@ pub enum PlayerProbe {
         message: String,
         hint: String,
     },
+    /// Lecteur lancé dont on ne connaît pas la piste, sans que ce soit une
+    /// panne (module non installé) : simple conseil, pas de point jaune.
+    Unknown {
+        player: String,
+        hint: String,
+    },
 }
 
 pub struct Inputs<'a> {
@@ -141,6 +147,28 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     let player_is_loudest =
         loudest.is_none_or(|a| a.name.to_lowercase().starts_with(&player_prefix));
 
+    // Appli suivie : le lecteur s'il est identifié, sinon la plus forte.
+    let focus_app: Option<&AppActivity> = if source.is_some() {
+        win.apps
+            .iter()
+            .filter(|a| a.name.to_lowercase().starts_with(&player_prefix))
+            .max_by(|a, b| a.peak.total_cmp(&b.peak))
+    } else {
+        loudest.filter(|a| a.peak > ACTIVE_THRESHOLD)
+    };
+    // Niveaux par canal de cette appli seule (vumètre de sa session).
+    let focus_levels: Option<&[f32]> = focus_app
+        .filter(|a| a.channels.len() == out_pos.len())
+        .map(|a| a.channels.as_slice());
+    let app_mask = match focus_levels {
+        Some(l) => out_pos
+            .iter()
+            .zip(l)
+            .filter(|(_, v)| **v > ACTIVE_THRESHOLD)
+            .fold(0u32, |m, (b, _)| m | b),
+        None => active_mask,
+    };
+
     let bitstream = playing
         && source.as_ref().is_some_and(|s| s.codec.is_bitstreamable())
         && player_app_peak <= ACTIVE_THRESHOLD
@@ -167,14 +195,17 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         .filter_map(|r| r.windows)
         .collect();
 
-    let upmix = match (source_mask, playing && player_is_loudest && !bitstream) {
+    // Avec le vumètre de l'appli, l'upmix se juge sur ses seuls canaux ;
+    // sans lui, seulement si le lecteur est l'appli la plus forte.
+    let upmix_ok = playing && !bitstream && (focus_levels.is_some() || player_is_loudest);
+    let upmix = match (source_mask, upmix_ok) {
         (Some(sm), true) => {
             let src_n = sm.count_ones();
-            let act_n = active_mask.count_ones();
+            let act_n = app_mask.count_ones();
             (act_n > src_n).then(|| {
                 (
                     Layout::from_mask(sm).label(),
-                    Layout::from_mask(active_mask).label(),
+                    Layout::from_mask(app_mask).label(),
                 )
             })
         }
@@ -208,6 +239,10 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         _ => None,
     });
     let partial = player_error.is_some();
+    let player_hint: Option<String> = inp.players.iter().find_map(|p| match p {
+        PlayerProbe::Unknown { hint, .. } => Some(hint.clone()),
+        _ => None,
+    });
 
     // ---- Badge -------------------------------------------------------------
     let (badge, heights) = if bitstream {
@@ -261,19 +296,48 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             });
         }
         None => {
-            let (title, sub) = match loudest.filter(|a| a.peak > ACTIVE_THRESHOLD) {
-                Some(a) => (
-                    a.name.clone(),
-                    "Appli la plus forte en ce moment".to_string(),
+            let (title, line, mut sub) = match focus_app {
+                Some(a) => {
+                    let line = match focus_levels {
+                        Some(_) if app_mask != 0 => {
+                            let l = Layout::from_mask(app_mask).label();
+                            let n = app_mask.count_ones();
+                            if n <= 2 {
+                                format!("Remplit {} : {l}", names(&channels::positions(app_mask)))
+                            } else {
+                                format!("Remplit {n} canaux : {l}")
+                            }
+                        }
+                        _ => "Format d'origine inconnu : Windows ne le publie pas".to_string(),
+                    };
+                    (
+                        a.name.clone(),
+                        line,
+                        "Appli la plus forte en ce moment".to_string(),
+                    )
+                }
+                None => (
+                    "Aucune appli n'émet de son".to_string(),
+                    String::new(),
+                    String::new(),
                 ),
-                None => ("Aucune appli n'émet de son".to_string(), String::new()),
             };
+            if let Some(h) = &player_hint {
+                if !sub.is_empty() {
+                    sub.push_str(" · ");
+                }
+                sub.push_str(h);
+            }
             stages.push(Stage {
                 step: "1 · Ce que joue l'app",
-                via: "non exposé".into(),
+                via: if focus_levels.is_some() && focus_app.is_some() {
+                    "canaux mesurés".into()
+                } else {
+                    "non exposé".into()
+                },
                 codec_badge: None,
                 title,
-                line: "Format d'origine inconnu : Windows ne le publie pas".into(),
+                line,
                 sub,
                 arrow: None,
             });
@@ -509,6 +573,64 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         summary.push_str(&format!("! {w}\n"));
     }
 
+    // ---- Plan de la pièce -----------------------------------------------------
+    let level_of = |bit: u32| -> f32 {
+        let i = out_pos.iter().position(|b| *b == bit);
+        match (i, focus_levels) {
+            (Some(i), Some(l)) => l.get(i).copied().unwrap_or(0.0),
+            (Some(i), None) => win.peaks.get(i).copied().unwrap_or(0.0),
+            (None, _) => 0.0,
+        }
+        .clamp(0.0, 1.0)
+    };
+    let room: Vec<RoomTile> = if bitstream {
+        Vec::new()
+    } else {
+        map.iter()
+            .filter_map(|r| match (&r.route, r.windows, r.source) {
+                (Route::Merged(_), _, Some(src)) => Some(RoomTile {
+                    bit: src,
+                    level: 0.0,
+                    kind: TileKind::Merged(channels::merge_targets(src, out_mask)),
+                }),
+                (route, Some(w), _) => {
+                    let level = level_of(w);
+                    let on = level > ACTIVE_THRESHOLD;
+                    let kind = if !on {
+                        TileKind::Off
+                    } else if *route == Route::Void {
+                        TileKind::Void
+                    } else if source_mask.is_some() && r.source.is_none() {
+                        TileKind::Upmix
+                    } else {
+                        TileKind::Active
+                    };
+                    Some(RoomTile {
+                        bit: w,
+                        level,
+                        kind,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let room_title = {
+        let left = match (focus_app, focus_levels) {
+            (Some(a), Some(_)) => format!("Canaux de {}", a.name),
+            _ => "Canaux de la sortie Windows".to_string(),
+        };
+        let right = match source_mask {
+            Some(m) => format!(
+                "source {} → Windows {}",
+                Layout::from_mask(m).label(),
+                out_layout.label()
+            ),
+            None => format!("Windows {}", out_layout.label()),
+        };
+        (left, right)
+    };
+
     let sig = Signature {
         source: lines.first().cloned().unwrap_or_default(),
         out_label: out_layout.label(),
@@ -524,6 +646,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         status_line,
         stages,
         map,
+        room,
+        room_title,
         declared_label: declared.map(|d| d.label()),
         meters: if bitstream {
             meters
@@ -622,6 +746,7 @@ mod tests {
                     name: n.to_string(),
                     pid: i as u32,
                     peak: *p,
+                    channels: Vec::new(),
                 })
                 .collect(),
             error: None,
@@ -789,6 +914,108 @@ mod tests {
         );
         assert!(t.encode_utf16().count() <= TOOLTIP_MAX);
         assert!(t.contains("Windows : 8 canaux"));
+    }
+
+    fn with_channels(mut w: WindowsAudio, name: &str, ch: &[f32]) -> WindowsAudio {
+        for a in &mut w.apps {
+            if a.name == name {
+                a.channels = ch.to_vec();
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn app_channels_without_player() {
+        let cfg = Config::default();
+        // Le mixeur est en 5.1 mais l'appli ne remplit que l'avant.
+        let w = with_channels(
+            win(
+                MASK_5_1,
+                &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+                &[("vlc.exe", 0.5)],
+            ),
+            "vlc.exe",
+            &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+        );
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.stages[0].line, "Remplit FL, FR : 2.0");
+        assert_eq!(s.stages[0].via, "canaux mesurés");
+        assert_eq!(s.room_title.0, "Canaux de vlc.exe");
+        let on: Vec<u32> = s
+            .room
+            .iter()
+            .filter(|t| t.kind == TileKind::Active)
+            .map(|t| t.bit)
+            .collect();
+        assert_eq!(on, vec![channels::FL, channels::FR]);
+    }
+
+    #[test]
+    fn room_shows_merge_arrows_7_1_into_5_1_back() {
+        let cfg = Config::default();
+        let back = channels::MASK_5_1_BACK;
+        let w = with_channels(
+            win(back, &[0.5; 6], &[("vlc.exe", 0.5)]),
+            "vlc.exe",
+            &[0.5; 6],
+        );
+        let s = run(&cfg, &vlc(Codec::Dts, MASK_7_1, 48000), &w);
+        assert_eq!(s.situation, Situation::Merged);
+        let merged: Vec<(u32, Vec<u32>)> = s
+            .room
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TileKind::Merged(to) => Some((t.bit, to.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            merged,
+            vec![
+                (channels::SL, vec![channels::BL]),
+                (channels::SR, vec![channels::BR])
+            ]
+        );
+        assert_eq!(s.room_title.1, "source 7.1 → Windows 5.1");
+    }
+
+    #[test]
+    fn upmix_judged_on_player_channels_only() {
+        let cfg = Config::default();
+        // Un jeu remplit tout le 5.1, VLC (stéréo) seulement l'avant : pas d'upmix.
+        let w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.2), ("game.exe", 0.6)]);
+        let w = with_channels(w, "vlc.exe", &[0.2, 0.2, 0.0, 0.0, 0.0, 0.0]);
+        let w = with_channels(w, "game.exe", &[0.6; 6]);
+        let s = run(&cfg, &vlc(Codec::Aac, MASK_STEREO, 48000), &w);
+        assert_ne!(s.situation, Situation::Upmix);
+        // VLC remplit les 6 canaux d'une source stéréo : upmix, tuiles en bleu.
+        let w = with_channels(
+            win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]),
+            "vlc.exe",
+            &[0.5; 6],
+        );
+        let s = run(&cfg, &vlc(Codec::Aac, MASK_STEREO, 48000), &w);
+        assert_eq!(s.situation, Situation::Upmix);
+        assert_eq!(
+            s.room.iter().filter(|t| t.kind == TileKind::Upmix).count(),
+            4
+        );
+    }
+
+    #[test]
+    fn unknown_player_is_a_hint_not_partial() {
+        let cfg = Config::default();
+        let s = run(
+            &cfg,
+            &[PlayerProbe::Unknown {
+                player: "VLC".into(),
+                hint: "Piste exacte : clic droit › Installer le module VLC".into(),
+            }],
+            &win(MASK_STEREO, &[0.3; 2], &[("vlc.exe", 0.3)]),
+        );
+        assert!(!s.partial);
+        assert!(s.stages[0].sub.contains("Installer le module VLC"));
     }
 
     #[test]
