@@ -35,12 +35,30 @@ pub struct PlayerStatus {
     pub audio: Vec<AudioStream>,
     /// Remarque sur la piste retenue quand le lecteur ne dit pas laquelle est active.
     pub track_note: Option<String>,
+    /// Index dans `audio` de la piste réellement jouée, si le lecteur le dit.
+    pub active: Option<usize>,
 }
 
 impl PlayerStatus {
+    /// Piste jouée, sinon la première (piste par défaut du fichier).
     pub fn main_audio(&self) -> Option<&AudioStream> {
-        self.audio.first()
+        self.active
+            .and_then(|i| self.audio.get(i))
+            .or_else(|| self.audio.first())
     }
+}
+
+/// Une piste audio du média, pour la liste de la fenêtre de détail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackRow {
+    /// « Anglais », « Surround 7.1 - [Anglais] », « Piste 2 ».
+    pub label: String,
+    /// « DTS-HD 7.1 · 48 kHz ».
+    pub detail: String,
+    /// Piste jouée (confirmée par le lecteur).
+    pub active: bool,
+    /// Piste supposée faute d'info du lecteur (piste par défaut).
+    pub assumed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +271,8 @@ pub struct Snapshot {
     pub status_line: String,
     pub stages: Vec<Stage>,
     pub map: Vec<MapRow>,
+    /// Toutes les pistes audio du média en cours, la jouée marquée.
+    pub tracks: Vec<TrackRow>,
     /// Plan de la pièce : les canaux de l'appli suivie, fusions et upmix compris.
     pub room: Vec<RoomTile>,
     /// Titre du plan (« Canaux de vlc.exe ») et légende à droite (« source 7.1 → Windows 5.1 »).
@@ -296,6 +316,7 @@ impl Snapshot {
             status_line: msg.into(),
             stages: Vec::new(),
             map: Vec::new(),
+            tracks: Vec::new(),
             room: Vec::new(),
             room_title: (String::new(), String::new()),
             declared_label: None,

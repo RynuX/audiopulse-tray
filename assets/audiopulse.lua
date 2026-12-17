@@ -50,6 +50,7 @@ local function snapshot()
     -- Piste audio choisie : position parmi les pistes audio (hors « Désactiver »).
     -- Protégé à part : si l'API diffère, le reste est quand même écrit.
     local cur, index, label = nil, -1, ""
+    local labels = {}
     pcall(function()
         cur = vlc.var.get(input, "audio-es")
         local vals, texts = vlc.var.get_list(input, "audio-es")
@@ -59,6 +60,7 @@ local function snapshot()
         local k = 0
         for i, v in ipairs(vals) do
             if type(v) == "number" and v >= 0 then
+                labels[#labels + 1] = str((type(texts) == "table" and texts[i]) or "")
                 if v == cur then
                     index = k
                     label = (type(texts) == "table" and texts[i]) or ""
@@ -70,6 +72,7 @@ local function snapshot()
     out[#out + 1] = '"audio_es":' .. (tonumber(cur) and tostring(cur) or "null")
     out[#out + 1] = '"selected_index":' .. tostring(index)
     out[#out + 1] = '"selected_label":' .. str(label)
+    out[#out + 1] = '"labels":[' .. table.concat(labels, ",") .. "]"
 
     local item = vlc.input.item()
     if item then

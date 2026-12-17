@@ -136,6 +136,7 @@ pub fn parse_status(json: &str) -> Result<PlayerStatus, String> {
         title,
         audio,
         track_note,
+        active: None,
     })
 }
 

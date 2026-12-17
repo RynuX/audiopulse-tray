@@ -925,6 +925,61 @@ impl Painter {
         }
         self.y += gap - self.px(8.0);
 
+        // Pistes audio du média : toutes, la jouée en évidence.
+        if !s.tracks.is_empty() {
+            let right = if s.tracks.iter().any(|t| t.active) {
+                "▶ JOUÉE"
+            } else {
+                "▶ SUPPOSÉE (PISTE PAR DÉFAUT)"
+            };
+            self.caps_header("PISTES AUDIO DU MÉDIA", right, x0, x1);
+            let row_h = self.px(24.0);
+            let split = x0 + (x1 - x0) * 52 / 100;
+            for t in &s.tracks {
+                let on = t.active || t.assumed;
+                if on {
+                    let (bg, border) = tone_bg(Tone::Info);
+                    self.round_rect(
+                        RECT {
+                            left: x0,
+                            top: self.y,
+                            right: x1,
+                            bottom: self.y + row_h,
+                        },
+                        bg,
+                        Some(border),
+                        5.0,
+                    );
+                }
+                let (font, color) = if on {
+                    (self.fonts.bold, C_TEXT)
+                } else {
+                    (self.fonts.body, C_MUTED)
+                };
+                let mark = if on { "▶ " } else { "    " };
+                self.text(
+                    &format!("{mark}{}", t.label),
+                    font,
+                    color,
+                    x0 + self.px(8.0),
+                    split - self.px(6.0),
+                    self.y + self.px(3.0),
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                self.text(
+                    &t.detail,
+                    self.fonts.body,
+                    if on { C_TEXT2 } else { C_MUTED },
+                    split,
+                    x1 - self.px(8.0),
+                    self.y + self.px(3.0),
+                    DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                self.y += row_h + self.px(2.0);
+            }
+            self.y += gap;
+        }
+
         // Plan de la pièce : les canaux de l'appli suivie, à leur place.
         if !s.room.is_empty() {
             self.caps_header(
