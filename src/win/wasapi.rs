@@ -238,9 +238,7 @@ impl Wasapi {
                 }),
             }
             s.peak = 0.0;
-            for v in &mut s.chan {
-                *v = 0.0;
-            }
+            s.chan.fill(0.0);
         }
         (peaks, apps)
     }
