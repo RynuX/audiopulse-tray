@@ -1,10 +1,9 @@
-//! Agrégateur : fusionne VLC et Windows en un `Snapshot` affichable,
+//! Agrégateur : fusionne les lecteurs (VLC, MPC) et Windows en un `Snapshot` affichable,
 //! et détecte fusion (downmix), son dans le vide, upmix, bitstream, silence.
 
 use crate::channels::{self, Layout, Route};
 use crate::config::{Config, SourcePriority};
 use crate::model::*;
-use crate::vlc::{PlayState, VlcError, VlcStatus};
 use std::time::Duration;
 
 /// Seuil de « canal actif » : environ −60 dBFS.
@@ -12,17 +11,21 @@ pub const ACTIVE_THRESHOLD: f32 = 0.001;
 /// Limite Windows de `NOTIFYICONDATAW::szTip` (128 avec le zéro final).
 pub const TOOLTIP_MAX: usize = 127;
 
+/// Résultat de l'interrogation d'un lecteur lancé.
 #[derive(Debug, Clone, PartialEq)]
-pub enum VlcProbe {
-    Disabled,
-    NotRunning,
-    Ok(VlcStatus),
-    Err(VlcError),
+pub enum PlayerProbe {
+    Ok(PlayerStatus),
+    Err {
+        player: String,
+        message: String,
+        hint: String,
+    },
 }
 
 pub struct Inputs<'a> {
     pub cfg: &'a Config,
-    pub vlc: &'a VlcProbe,
+    /// Lecteurs lancés, par ordre de priorité.
+    pub players: &'a [PlayerProbe],
     pub win: &'a WindowsAudio,
     /// Depuis combien de temps aucun canal ne dépasse le seuil.
     pub silent_for: Duration,
@@ -30,14 +33,12 @@ pub struct Inputs<'a> {
 
 /// Source retenue côté lecteur.
 struct Source<'a> {
-    player: &'static str,
-    status: &'a VlcStatus,
+    status: &'a PlayerStatus,
     codec: Codec,
     mask: Option<u32>,
     sample_rate: Option<u32>,
     bitrate: Option<u32>,
     language: Option<String>,
-    tracks: usize,
 }
 
 pub fn khz(hz: u32) -> String {
@@ -92,39 +93,53 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         });
     }
 
-    // Source lecteur.
-    let vlc_status = match inp.vlc {
-        VlcProbe::Ok(s) if cfg.ui.source_priority != SourcePriority::Windows => Some(s),
-        _ => None,
+    // Source lecteur : celui qui joue, sinon celui en pause, dans l'ordre de priorité.
+    let statuses: Vec<&PlayerStatus> = if cfg.ui.source_priority == SourcePriority::Windows {
+        Vec::new()
+    } else {
+        inp.players
+            .iter()
+            .filter_map(|p| match p {
+                PlayerProbe::Ok(s) if s.state != PlayState::Stopped && !s.audio.is_empty() => {
+                    Some(s)
+                }
+                _ => None,
+            })
+            .collect()
     };
-    let source: Option<Source> = vlc_status.and_then(|s| {
-        if s.state == PlayState::Stopped {
-            return None;
-        }
+    let chosen = statuses
+        .iter()
+        .find(|s| s.state == PlayState::Playing)
+        .or_else(|| statuses.first())
+        .copied();
+    let source: Option<Source> = chosen.and_then(|s| {
         let a = s.main_audio()?;
         Some(Source {
-            player: "VLC",
             status: s,
             codec: a.codec.clone(),
             mask: a.channel_mask,
             sample_rate: a.sample_rate,
             bitrate: a.bitrate_kbps,
             language: a.language.clone(),
-            tracks: s.audio.len(),
         })
     });
     let playing = source
         .as_ref()
         .is_some_and(|s| s.status.state == PlayState::Playing);
 
+    let player_prefix = source
+        .as_ref()
+        .map(|s| s.status.exe_prefix.to_lowercase())
+        .unwrap_or_else(|| "\u{0}".into());
     let player_app_peak = win
         .apps
         .iter()
-        .filter(|a| a.name.to_lowercase().starts_with("vlc"))
+        .filter(|a| a.name.to_lowercase().starts_with(&player_prefix))
         .map(|a| a.peak)
         .fold(0.0f32, f32::max);
     let loudest = win.apps.iter().max_by(|a, b| a.peak.total_cmp(&b.peak));
-    let player_is_loudest = loudest.is_none_or(|a| a.name.to_lowercase().starts_with("vlc"));
+    let player_is_loudest =
+        loudest.is_none_or(|a| a.name.to_lowercase().starts_with(&player_prefix));
 
     let bitstream = playing
         && source.as_ref().is_some_and(|s| s.codec.is_bitstreamable())
@@ -184,11 +199,15 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         Situation::Normal
     };
 
-    let vlc_error = match inp.vlc {
-        VlcProbe::Err(e) => Some(e.clone()),
+    let player_error: Option<(String, String, String)> = inp.players.iter().find_map(|p| match p {
+        PlayerProbe::Err {
+            player,
+            message,
+            hint,
+        } => Some((player.clone(), message.clone(), hint.clone())),
         _ => None,
-    };
-    let partial = vlc_error.is_some();
+    });
+    let partial = player_error.is_some();
 
     // ---- Badge -------------------------------------------------------------
     let (badge, heights) = if bitstream {
@@ -218,11 +237,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             if let Some(l) = &s.language {
                 sub.push(format!("Piste « {l} »"));
             }
-            if s.tracks > 1 {
-                sub.push(format!(
-                    "{} pistes audio, la 1re est affichée (VLC ne dit pas laquelle est active)",
-                    s.tracks
-                ));
+            if let Some(n) = &s.status.track_note {
+                sub.push(n.clone());
             }
             if s.status.state == PlayState::Paused {
                 sub.push("en pause".into());
@@ -236,7 +252,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 .unwrap_or_default();
             stages.push(Stage {
                 step: "1 · Ce que joue l'app",
-                via: format!("{} (HTTP)", s.player),
+                via: format!("{} ({})", s.status.player, s.status.via),
                 codec_badge: Some(s.codec.display().to_uppercase()),
                 title: format!("{}{}", s.codec.display(), layout),
                 line: line.join(" · "),
@@ -402,15 +418,13 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             Tone::Bitstream,
         ));
     }
-    if let Some(e) = &vlc_error {
-        let hint = match e {
-            VlcError::NoPassword | VlcError::Unauthorized => {
-                " Renseigne [vlc] password dans Paramètres."
-            }
-            VlcError::NotListening => " Active l'interface « Web » dans les préférences de VLC.",
-            _ => "",
+    if let Some((_, message, hint)) = &player_error {
+        let msg = if hint.is_empty() {
+            format!("{message}.")
+        } else {
+            format!("{message}. {hint}")
         };
-        warnings.push((format!("{}.{hint}", e.message()), Tone::Warn));
+        warnings.push((msg, Tone::Warn));
     }
     if let Some(e) = &win.error {
         warnings.push((e.clone(), Tone::Warn));
@@ -418,9 +432,9 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
 
     // ---- Tooltip -----------------------------------------------------------
     let mut lines: Vec<String> = Vec::new();
-    lines.push(match (&source, &vlc_error) {
+    lines.push(match (&source, &player_error) {
         (Some(s), _) => {
-            let mut l = format!("{} ▶ {}", s.player, s.codec.short());
+            let mut l = format!("{} ▶ {}", s.status.player, s.codec.short());
             if let Some(m) = s.mask {
                 l.push(' ');
                 l.push_str(&Layout::from_mask(m).label());
@@ -435,7 +449,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             }
             l
         }
-        (None, Some(e)) => format!("VLC : {}", e.message()),
+        (None, Some((player, message, _))) => format!("{player} : {message}"),
         (None, None) => match loudest.filter(|a| a.peak > ACTIVE_THRESHOLD) {
             Some(a) => format!("{} ▶ son actif", a.name),
             None if silence => "Silence".to_string(),
@@ -495,6 +509,13 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         summary.push_str(&format!("! {w}\n"));
     }
 
+    let sig = Signature {
+        source: lines.first().cloned().unwrap_or_default(),
+        out_label: out_layout.label(),
+        out_channels: out_layout.total(),
+        device: win.device_name.clone(),
+    };
+
     Snapshot {
         situation,
         partial,
@@ -527,6 +548,10 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         tooltip,
         summary,
         menu_header,
+        history: Vec::new(),
+        notify: None,
+        notify_id: 0,
+        sig,
     }
 }
 
@@ -577,7 +602,6 @@ pub fn fit_tooltip(mut lines: Vec<String>, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::channels::{MASK_5_1, MASK_7_1, MASK_STEREO};
-    use crate::vlc::AudioStream;
 
     fn win(mask: u32, peaks: &[f32], apps: &[(&str, f32)]) -> WindowsAudio {
         WindowsAudio {
@@ -604,8 +628,12 @@ mod tests {
         }
     }
 
-    fn vlc(codec: Codec, mask: u32, sr: u32) -> VlcProbe {
-        VlcProbe::Ok(VlcStatus {
+    fn vlc(codec: Codec, mask: u32, sr: u32) -> Vec<PlayerProbe> {
+        vec![PlayerProbe::Ok(PlayerStatus {
+            player: "VLC".into(),
+            exe_prefix: "vlc".into(),
+            via: "HTTP".into(),
+            track_note: None,
             state: PlayState::Playing,
             title: Some("film.mkv".into()),
             audio: vec![AudioStream {
@@ -616,13 +644,13 @@ mod tests {
                 bitrate_kbps: None,
                 language: Some("French".into()),
             }],
-        })
+        })]
     }
 
-    fn run(cfg: &Config, v: &VlcProbe, w: &WindowsAudio) -> Snapshot {
+    fn run(cfg: &Config, v: &[PlayerProbe], w: &WindowsAudio) -> Snapshot {
         analyze(&Inputs {
             cfg,
-            vlc: v,
+            players: v,
             win: w,
             silent_for: Duration::ZERO,
         })
@@ -724,14 +752,14 @@ mod tests {
         let w = win(MASK_7_1, &[0.0; 8], &[]);
         let s = analyze(&Inputs {
             cfg: &cfg,
-            vlc: &VlcProbe::NotRunning,
+            players: &[],
             win: &w,
             silent_for: Duration::from_secs(10),
         });
         assert_eq!(s.situation, Situation::Silence);
         assert_eq!(s.badge, "7.1");
         let w = win(MASK_7_1, &[0.4; 8], &[("game.exe", 0.4)]);
-        let s = run(&cfg, &VlcProbe::NotRunning, &w);
+        let s = run(&cfg, &[], &w);
         assert_eq!(s.situation, Situation::Normal);
         assert!(s.tooltip.starts_with("game.exe ▶ son actif"));
     }
@@ -741,7 +769,11 @@ mod tests {
         let cfg = Config::default();
         let s = run(
             &cfg,
-            &VlcProbe::Err(VlcError::NoPassword),
+            &[PlayerProbe::Err {
+                player: "VLC".into(),
+                message: "mot de passe VLC à renseigner".into(),
+                hint: String::new(),
+            }],
             &win(MASK_STEREO, &[0.3; 2], &[("vlc.exe", 0.3)]),
         );
         assert!(s.partial);

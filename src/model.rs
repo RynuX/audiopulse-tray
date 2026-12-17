@@ -3,6 +3,46 @@
 
 use crate::channels::MapRow;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+/// Un flux audio du média en cours, tel que le lecteur ou le fichier le décrit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioStream {
+    pub name: String,
+    pub codec: Codec,
+    pub channel_mask: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    pub language: Option<String>,
+}
+
+/// Lecteur compatible et ce qu'il joue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerStatus {
+    /// « VLC », « MPC-HC », « MPC-BE ».
+    pub player: String,
+    /// Préfixe du nom d'exécutable, pour retrouver sa session audio.
+    pub exe_prefix: String,
+    /// Comment les infos ont été obtenues (« HTTP », « HTTP + fichier »).
+    pub via: String,
+    pub state: PlayState,
+    pub title: Option<String>,
+    pub audio: Vec<AudioStream>,
+    /// Remarque sur la piste retenue quand le lecteur ne dit pas laquelle est active.
+    pub track_note: Option<String>,
+}
+
+impl PlayerStatus {
+    pub fn main_audio(&self) -> Option<&AudioStream> {
+        self.audio.first()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Codec {
     Ac3,
@@ -194,6 +234,24 @@ pub struct Snapshot {
     pub summary: String,
     /// Ligne d'état en tête du menu contextuel.
     pub menu_header: String,
+    /// Derniers changements de format (heure, description), du plus récent au plus ancien.
+    pub history: Vec<(String, String)>,
+    /// Notification à afficher (titre, texte), calculée par le collecteur.
+    pub notify: Option<(String, String)>,
+    /// Numéro de la notification, pour ne l'afficher qu'une fois.
+    pub notify_id: u64,
+    /// Résumé comparable d'un instantané à l'autre (historique, notifications).
+    pub sig: Signature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Signature {
+    /// « VLC ▶ DTS-HD 7.1 », ou l'appli la plus forte.
+    pub source: String,
+    /// Disposition de sortie Windows (« 5.1 »).
+    pub out_label: String,
+    pub out_channels: u8,
+    pub device: String,
 }
 
 impl Snapshot {
@@ -213,6 +271,10 @@ impl Snapshot {
             tooltip: format!("AudioPulse\n{msg}"),
             summary: msg.into(),
             menu_header: msg.into(),
+            history: Vec::new(),
+            notify: None,
+            notify_id: 0,
+            sig: Signature::default(),
         }
     }
 }

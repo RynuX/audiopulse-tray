@@ -10,10 +10,13 @@ use super::detail::{self, Detail};
 use super::icon::{self, IconSpec};
 use super::util::{self, copy_wide, wide};
 use super::{process, wasapi::Wasapi};
-use crate::analysis::{self, Inputs, VlcProbe};
+use crate::analysis::{self, Inputs, PlayerProbe};
 use crate::config::{self, Config, SourcePriority};
+use crate::history::Tracker;
+use crate::model::{PlayState, PlayerStatus};
 use crate::model::{Snapshot, WindowsAudio};
 use crate::vlc;
+use crate::{media, mpc};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +27,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -42,6 +46,7 @@ const ID_REFRESH: usize = 102;
 const ID_PRIO_AUTO: usize = 110;
 const ID_PRIO_VLC: usize = 111;
 const ID_PRIO_WIN: usize = 112;
+const ID_PRIO_MPC: usize = 113;
 const ID_SETTINGS: usize = 120;
 const ID_SOUND: usize = 121;
 const ID_AUTOSTART: usize = 122;
@@ -69,6 +74,7 @@ struct App {
     taskbar_created: u32,
     config_path: PathBuf,
     detail: Detail,
+    last_notify_id: u64,
 }
 
 thread_local! {
@@ -149,6 +155,7 @@ pub fn run() {
                 taskbar_created,
                 config_path,
                 detail: Detail::new(hinst),
+                last_notify_id: 0,
             })
         });
         with_app(|app| app.add_tray_icon());
@@ -253,6 +260,20 @@ impl App {
                 self.add_tray_icon();
             }
         }
+        // Notification (toast Windows), une seule fois par événement.
+        if s.notify_id > self.last_notify_id {
+            self.last_notify_id = s.notify_id;
+            if let Some((title, text)) = &s.notify {
+                let mut n = self.nid();
+                n.uFlags = NIF_INFO;
+                n.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+                copy_wide(&mut n.szInfoTitle, title);
+                copy_wide(&mut n.szInfo, text);
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
+                }
+            }
+        }
         // Le collecteur accélère quand la fenêtre est ouverte : on resynchronise
         // ce drapeau ici au cas où un message de fermeture aurait été perdu.
         self.shared
@@ -328,6 +349,7 @@ impl App {
             }
             ID_PRIO_AUTO => self.set_priority(SourcePriority::Auto),
             ID_PRIO_VLC => self.set_priority(SourcePriority::Vlc),
+            ID_PRIO_MPC => self.set_priority(SourcePriority::Mpc),
             ID_PRIO_WIN => self.set_priority(SourcePriority::Windows),
             ID_SETTINGS => unsafe {
                 let _ = config::load_or_create(&self.config_path);
@@ -402,6 +424,7 @@ fn show_menu() {
             };
             item(ID_PRIO_AUTO, "Automatique", prio == SourcePriority::Auto);
             item(ID_PRIO_VLC, "VLC", prio == SourcePriority::Vlc);
+            item(ID_PRIO_MPC, "MPC-HC / MPC-BE", prio == SourcePriority::Mpc);
             item(
                 ID_PRIO_WIN,
                 "Windows seulement",
@@ -537,6 +560,9 @@ fn collector(
     let mut cfg_error: Option<String> = None;
     let mut next_full = Instant::now();
     let mut last_sound = Instant::now();
+    let mut media_cache: MediaCache = None;
+    let mut tracker = Tracker::default();
+    let mut notify_id: u64 = 0;
 
     loop {
         let detail_open = shared.detail_open.load(Ordering::Relaxed);
@@ -596,15 +622,29 @@ fn collector(
                 last_sound = Instant::now();
             }
 
-            let vlc = probe_vlc(&cfg);
+            let players = probe_players(&cfg, &mut media_cache);
             let mut snap = analysis::analyze(&Inputs {
                 cfg: &cfg,
-                vlc: &vlc,
+                players: &players,
                 win: &win,
                 silent_for: last_sound.elapsed(),
             });
             if let Some(e) = &cfg_error {
                 snap.warnings.push((e.clone(), crate::model::Tone::Warn));
+            }
+            if let Some(n) =
+                tracker.observe(&snap, &local_stamp(), Instant::now(), cfg.ui.notifications)
+            {
+                notify_id += 1;
+                snap.notify = Some(n);
+                snap.notify_id = notify_id;
+            }
+            snap.history = tracker.entries();
+            if !snap.history.is_empty() {
+                snap.summary.push_str("\nHistorique :\n");
+                for (t, h) in &snap.history {
+                    snap.summary.push_str(&format!("  {t}  {h}\n"));
+                }
             }
             if let Ok(mut s) = shared.snapshot.lock() {
                 *s = snap;
@@ -630,20 +670,109 @@ fn collector(
     unsafe { CoUninitialize() };
 }
 
-fn probe_vlc(cfg: &Config) -> VlcProbe {
-    if !cfg.vlc.enabled || cfg.ui.source_priority == SourcePriority::Windows {
-        return VlcProbe::Disabled;
+/// Dernier fichier inspecté (chemin, résultat) : on ne relit pas l'en-tête
+/// à chaque relevé.
+type MediaCache = Option<(String, Result<media::MediaAudio, String>)>;
+
+/// Interroge les lecteurs lancés, dans l'ordre de priorité.
+fn probe_players(cfg: &Config, cache: &mut MediaCache) -> Vec<PlayerProbe> {
+    if cfg.ui.source_priority == SourcePriority::Windows {
+        return Vec::new();
     }
-    // Pas de requête HTTP si VLC ne tourne pas : rien à payer au repos.
-    if !process::is_running("vlc") {
-        return VlcProbe::NotRunning;
+    let mut vlc_probe = None;
+    let mut mpc_probe = None;
+    // Pas de requête HTTP si le lecteur ne tourne pas : rien à payer au repos.
+    if cfg.vlc.enabled && process::is_running("vlc") {
+        vlc_probe = Some(
+            match vlc::fetch(
+                &cfg.vlc.url,
+                &cfg.vlc.password,
+                Duration::from_millis(cfg.vlc.timeout_ms),
+            ) {
+                Ok(s) => PlayerProbe::Ok(s),
+                Err(e) => PlayerProbe::Err {
+                    player: "VLC".into(),
+                    message: e.message(),
+                    hint: e.hint().into(),
+                },
+            },
+        );
     }
-    match vlc::fetch(
-        &cfg.vlc.url,
-        &cfg.vlc.password,
-        Duration::from_millis(cfg.vlc.timeout_ms),
-    ) {
-        Ok(s) => VlcProbe::Ok(s),
-        Err(e) => VlcProbe::Err(e),
+    if cfg.mpc.enabled {
+        if let Some(exe) = process::running_name(&["mpc-hc", "mpc-be"]) {
+            mpc_probe = Some(probe_mpc(cfg, &exe, cache));
+        }
     }
+    let order = if cfg.ui.source_priority == SourcePriority::Mpc {
+        [mpc_probe, vlc_probe]
+    } else {
+        [vlc_probe, mpc_probe]
+    };
+    order.into_iter().flatten().collect()
+}
+
+fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {
+    let be = exe.to_lowercase().starts_with("mpc-be");
+    let player = if be { "MPC-BE" } else { "MPC-HC" };
+    let prefix = if be { "mpc-be" } else { "mpc-hc" };
+    let vars = match mpc::fetch(&cfg.mpc.url, Duration::from_millis(cfg.mpc.timeout_ms)) {
+        Ok(v) => v,
+        Err(e) => {
+            return PlayerProbe::Err {
+                player: player.into(),
+                message: e.message(),
+                hint: e.hint().into(),
+            }
+        }
+    };
+    let mut status = PlayerStatus {
+        player: player.into(),
+        exe_prefix: prefix.into(),
+        via: "HTTP".into(),
+        state: vars.state,
+        title: vars.file.clone(),
+        audio: Vec::new(),
+        track_note: None,
+    };
+    if vars.state == PlayState::Stopped {
+        return PlayerProbe::Ok(status);
+    }
+    let Some(path) = vars.filepath.clone() else {
+        return PlayerProbe::Ok(status);
+    };
+    if !cfg.mpc.read_files {
+        return PlayerProbe::Err {
+            player: player.into(),
+            message: "codec inconnu (lecture des fichiers désactivée)".into(),
+            hint: "[mpc] read_files = true pour lire le codec dans le fichier.".into(),
+        };
+    }
+    if cache.as_ref().map(|c| &c.0) != Some(&path) {
+        *cache = Some((path.clone(), media::inspect(std::path::Path::new(&path))));
+    }
+    match cache.as_ref().map(|c| &c.1) {
+        Some(Ok(m)) => {
+            status.via = "HTTP + fichier".into();
+            status.audio = m.tracks.clone();
+            if m.tracks.len() > 1 {
+                status.track_note = Some(format!(
+                    "{} pistes audio : celle par défaut du fichier est affichée (MPC ne dit pas laquelle est active)",
+                    m.tracks.len()
+                ));
+            }
+            PlayerProbe::Ok(status)
+        }
+        Some(Err(e)) => PlayerProbe::Err {
+            player: player.into(),
+            message: format!("codec illisible : {e}"),
+            hint: String::new(),
+        },
+        None => PlayerProbe::Ok(status),
+    }
+}
+
+/// Heure locale « HH:MM:SS » pour l'historique.
+fn local_stamp() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }

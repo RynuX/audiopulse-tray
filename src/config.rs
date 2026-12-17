@@ -11,7 +11,29 @@ pub struct Config {
     /// Installation réelle d'enceintes (« 5.1 », « 7.1.4 »…) ou « auto ».
     pub speakers: String,
     pub vlc: VlcConfig,
+    pub mpc: MpcConfig,
     pub ui: UiConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MpcConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub timeout_ms: u64,
+    /// Lire les en-têtes du fichier en cours pour connaître le codec.
+    pub read_files: bool,
+}
+
+impl Default for MpcConfig {
+    fn default() -> Self {
+        MpcConfig {
+            enabled: true,
+            url: "http://127.0.0.1:13579".into(),
+            timeout_ms: 250,
+            read_files: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +51,7 @@ pub enum SourcePriority {
     #[default]
     Auto,
     Vlc,
+    Mpc,
     Windows,
 }
 
@@ -40,6 +63,8 @@ pub struct UiConfig {
     pub show_device_name: bool,
     /// Secondes sans son avant de passer l'icône en « silence ».
     pub silence_after_s: u64,
+    /// Notification Windows quand la sortie change ou que le format se dégrade.
+    pub notifications: bool,
 }
 
 impl Default for Config {
@@ -48,6 +73,7 @@ impl Default for Config {
             poll_interval_ms: 1500,
             speakers: "auto".into(),
             vlc: VlcConfig::default(),
+            mpc: MpcConfig::default(),
             ui: UiConfig::default(),
         }
     }
@@ -71,6 +97,7 @@ impl Default for UiConfig {
             show_sample_rate: true,
             show_device_name: true,
             silence_after_s: 5,
+            notifications: true,
         }
     }
 }
@@ -80,6 +107,7 @@ impl Config {
     pub fn sanitized(mut self) -> Self {
         self.poll_interval_ms = self.poll_interval_ms.clamp(250, 60_000);
         self.vlc.timeout_ms = self.vlc.timeout_ms.clamp(50, 2_000);
+        self.mpc.timeout_ms = self.mpc.timeout_ms.clamp(50, 2_000);
         self.ui.silence_after_s = self.ui.silence_after_s.clamp(1, 600);
         self
     }
@@ -97,6 +125,7 @@ impl Config {
         let prio = match self.ui.source_priority {
             SourcePriority::Auto => "auto",
             SourcePriority::Vlc => "vlc",
+            SourcePriority::Mpc => "mpc",
             SourcePriority::Windows => "windows",
         };
         format!(
@@ -119,12 +148,24 @@ url = "{vlc_url}"
 password = "{vlc_password}"
 timeout_ms = {vlc_timeout}
 
+[mpc]
+# MPC-HC / MPC-BE : Options › Lecteur › Interface Web › « Écouter sur le port 13579 ».
+# L'interface web ne donne pas le codec : il est lu dans l'en-tête du fichier
+# (MKV, MP4), une seule fois par fichier. read_files = false pour s'en passer.
+enabled = {mpc_enabled}
+url = "{mpc_url}"
+timeout_ms = {mpc_timeout}
+read_files = {mpc_read}
+
 [ui]
-# "auto" | "vlc" | "windows"
+# "auto" | "vlc" | "mpc" | "windows"
 source_priority = "{prio}"
 show_sample_rate = {show_sr}
 show_device_name = {show_dev}
 silence_after_s = {silence}
+# Notification quand la sortie change, que des canaux sont fusionnés
+# ou envoyés sans enceinte, ou que le format de sortie baisse.
+notifications = {notif}
 "#,
             poll = self.poll_interval_ms,
             speakers = esc(&self.speakers),
@@ -132,6 +173,11 @@ silence_after_s = {silence}
             vlc_url = esc(&self.vlc.url),
             vlc_password = esc(&self.vlc.password),
             vlc_timeout = self.vlc.timeout_ms,
+            mpc_enabled = self.mpc.enabled,
+            mpc_url = esc(&self.mpc.url),
+            mpc_timeout = self.mpc.timeout_ms,
+            mpc_read = self.mpc.read_files,
+            notif = self.ui.notifications,
             show_sr = self.ui.show_sample_rate,
             show_dev = self.ui.show_device_name,
             silence = self.ui.silence_after_s,
@@ -188,7 +234,9 @@ mod tests {
         let mut c = Config::default();
         c.speakers = "5.1.2".into();
         c.vlc.password = "pa\"ss".into();
-        c.ui.source_priority = SourcePriority::Windows;
+        c.ui.source_priority = SourcePriority::Mpc;
+        c.mpc.read_files = false;
+        c.ui.notifications = false;
         let back = Config::parse(&c.to_toml()).unwrap();
         assert_eq!(back, c);
     }

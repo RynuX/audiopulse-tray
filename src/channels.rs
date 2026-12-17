@@ -107,7 +107,6 @@ impl Layout {
         Layout { main, lfe, top }
     }
 
-    #[allow(dead_code)] // utilisé par les tests
     pub fn total(&self) -> u8 {
         self.main + self.lfe + self.top
     }

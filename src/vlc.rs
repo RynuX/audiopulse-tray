@@ -8,41 +8,9 @@
 //!   parenthèses, « 48000 Hz », « 3F2R/LFE »…
 
 use crate::channels::{self, BL, BR, FC, FL, FLC, FR, FRC, LFE, SL, SR};
-use crate::model::Codec;
+use crate::model::{AudioStream, Codec, PlayState, PlayerStatus};
 use serde_json::Value;
 use std::time::Duration;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlayState {
-    Playing,
-    Paused,
-    Stopped,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AudioStream {
-    pub name: String,
-    pub codec: Codec,
-    pub channel_mask: Option<u32>,
-    pub sample_rate: Option<u32>,
-    pub bitrate_kbps: Option<u32>,
-    pub language: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct VlcStatus {
-    pub state: PlayState,
-    pub title: Option<String>,
-    pub audio: Vec<AudioStream>,
-}
-
-impl VlcStatus {
-    /// Flux audio retenu. VLC 3 ne dit pas quelle piste est active : s'il y en
-    /// a plusieurs, on prend la première et l'interface le signale.
-    pub fn main_audio(&self) -> Option<&AudioStream> {
-        self.audio.first()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VlcError {
@@ -57,6 +25,16 @@ pub enum VlcError {
 }
 
 impl VlcError {
+    pub fn hint(&self) -> &'static str {
+        match self {
+            VlcError::NoPassword | VlcError::Unauthorized => {
+                "Renseigne [vlc] password dans Paramètres."
+            }
+            VlcError::NotListening => "Active l'interface « Web » dans les préférences de VLC.",
+            _ => "",
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             VlcError::NotListening => "VLC lancé, interface web inactive".into(),
@@ -70,7 +48,7 @@ impl VlcError {
 
 /// Interroge VLC. Bloquant, mais borné par `timeout` : à appeler depuis le
 /// thread de collecte, jamais depuis le thread de l'interface.
-pub fn fetch(base_url: &str, password: &str, timeout: Duration) -> Result<VlcStatus, VlcError> {
+pub fn fetch(base_url: &str, password: &str, timeout: Duration) -> Result<PlayerStatus, VlcError> {
     if password.is_empty() {
         return Err(VlcError::NoPassword);
     }
@@ -110,7 +88,7 @@ pub fn fetch(base_url: &str, password: &str, timeout: Duration) -> Result<VlcSta
     parse_status(&body).map_err(VlcError::BadResponse)
 }
 
-pub fn parse_status(json: &str) -> Result<VlcStatus, String> {
+pub fn parse_status(json: &str) -> Result<PlayerStatus, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let state = match v.get("state").and_then(Value::as_str).unwrap_or("stopped") {
         "playing" => PlayState::Playing,
@@ -144,10 +122,20 @@ pub fn parse_status(json: &str) -> Result<VlcStatus, String> {
             }
         }
     }
-    Ok(VlcStatus {
+    let track_note = (audio.len() > 1).then(|| {
+        format!(
+            "{} pistes audio, la 1re est affichée (VLC ne dit pas laquelle est active)",
+            audio.len()
+        )
+    });
+    Ok(PlayerStatus {
+        player: "VLC".into(),
+        exe_prefix: "vlc".into(),
+        via: "HTTP".into(),
         state,
         title,
         audio,
+        track_note,
     })
 }
 

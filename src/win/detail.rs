@@ -982,6 +982,34 @@ impl Painter {
             self.y += gap;
         }
 
+        // Historique des changements de format (5 derniers).
+        if !s.history.is_empty() {
+            self.caps_header("HISTORIQUE", "", x0, x1);
+            let tw = self.text_width("00:00:00", self.fonts.small) + self.px(10.0);
+            for (t, h) in s.history.iter().take(5) {
+                self.text(
+                    t,
+                    self.fonts.small,
+                    C_MUTED,
+                    x0,
+                    x0 + tw,
+                    self.y,
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                let hh = self.text(
+                    h,
+                    self.fonts.small,
+                    C_TEXT2,
+                    x0 + tw,
+                    x1,
+                    self.y,
+                    DT_LEFT | DT_WORDBREAK,
+                );
+                self.y += hh + self.px(4.0);
+            }
+            self.y += gap;
+        }
+
         // Pied : raccourcis.
         self.fill(
             RECT {

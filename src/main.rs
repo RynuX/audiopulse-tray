@@ -8,7 +8,10 @@
 mod analysis;
 mod channels;
 mod config;
+mod history;
+mod media;
 mod model;
+mod mpc;
 mod vlc;
 
 #[cfg(windows)]
