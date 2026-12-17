@@ -32,11 +32,13 @@ struct State {
     badge: Option<HICON>,
     pinned: bool,
     closed_at: Option<Instant>,
+    /// Position choisie par l'utilisateur (glisser l'en-tête), gardée pour la session.
+    pos: Option<POINT>,
 }
 
 thread_local! {
     static STATE: RefCell<State> = const {
-        RefCell::new(State { hwnd: None, owner: HWND(std::ptr::null_mut()), snap: None, badge: None, pinned: false, closed_at: None })
+        RefCell::new(State { hwnd: None, owner: HWND(std::ptr::null_mut()), snap: None, badge: None, pinned: false, closed_at: None, pos: None })
     };
 }
 
@@ -108,7 +110,7 @@ impl Detail {
                 std::mem::size_of_val(&pref) as u32,
             );
             STATE.with(|s| s.borrow_mut().hwnd = Some(hwnd));
-            relayout(hwnd);
+            relayout(hwnd, true);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
@@ -123,7 +125,7 @@ impl Detail {
             s.hwnd
         });
         if let Some(h) = hwnd {
-            relayout(h);
+            relayout(h, false);
             unsafe {
                 let _ = InvalidateRect(Some(h), None, false);
             }
@@ -148,54 +150,112 @@ fn replace_icon(slot: &mut Option<HICON>, new: Option<HICON>) {
     }
 }
 
-/// Mesure le contenu et place la fenêtre au-dessus de la zone de notification
-/// (coin bas-droit de la zone de travail du moniteur de la souris).
-fn relayout(hwnd: HWND) {
+/// Hauteur de l'en-tête (zone de déplacement), en px logiques.
+const HEADER_H: f32 = 48.0;
+
+/// Mesure le contenu et dimensionne la fenêtre.
+///
+/// * À l'ouverture (`initial`) : à l'endroit où l'utilisateur l'a laissée
+///   pendant la session, sinon au-dessus de la zone de notification.
+/// * Lors d'une mise à jour : la fenêtre ne bouge pas, seule sa hauteur
+///   change. Si elle touche le bas de l'écran, elle grandit vers le haut.
+fn relayout(hwnd: HWND, initial: bool) {
     unsafe {
         let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
         let w = (WIDTH as f32 * scale) as i32;
-        let h = STATE.with(|s| {
+        let (h, saved) = STATE.with(|s| {
             let s = s.borrow();
             let dc = GetDC(Some(hwnd));
             let mut p = Painter::new(dc, scale, w, true);
             p.paint(s.snap.as_ref(), None, s.pinned);
             let h = p.y;
             ReleaseDC(Some(hwnd), dc);
-            h
+            (h, s.pos)
         });
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let margin = (12.0 * scale) as i32;
+
+        let mut cur = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut cur);
+        let anchor = if initial {
+            match saved {
+                Some(p) => p,
+                None => {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    pt
+                }
+            }
+        } else {
+            POINT {
+                x: cur.left,
+                y: cur.top,
+            }
+        };
+        let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let work = mi.rcWork;
-        let margin = (12.0 * scale) as i32;
         let h = h.min(work.bottom - work.top - 2 * margin);
-        // Barre des tâches en bas (cas courant) : coin bas-droit ; sinon près de la souris.
-        let x = (pt.x - w / 2).clamp(work.left + margin, work.right - w - margin);
-        let y = if pt.y > work.bottom - margin * 4 {
-            work.bottom - h - margin
+
+        let (x, y) = if initial && saved.is_none() {
+            // Barre des tâches en bas (cas courant) : coin bas-droit ; sinon près de la souris.
+            let x = anchor.x - w / 2;
+            let y = if anchor.y > work.bottom - margin * 4 {
+                work.bottom - h - margin
+            } else {
+                anchor.y + margin
+            };
+            (x, y)
+        } else if initial {
+            (anchor.x, anchor.y)
         } else {
-            (pt.y + margin).min(work.bottom - h - margin)
+            // Collée en bas : on garde le bas fixe, sinon le haut.
+            let bottom_docked = cur.bottom >= work.bottom - margin * 2;
+            if bottom_docked {
+                (cur.left, cur.bottom - h)
+            } else {
+                (cur.left, cur.top)
+            }
         };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y.max(work.top + margin),
-            w,
-            h,
-            SWP_NOACTIVATE,
-        );
+        let x = x.clamp(work.left, (work.right - w).max(work.left));
+        let y = y.clamp(work.top, (work.bottom - h).max(work.top));
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => {
+            // L'en-tête sert de poignée : Windows gère le glisser-déposer.
+            let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if hit.0 as u32 == HTCLIENT {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                if (pt.y as f32) < HEADER_H * scale {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            hit
+        }
+        WM_EXITSIZEMOVE => {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            STATE.with(|s| {
+                s.borrow_mut().pos = Some(POINT {
+                    x: r.left,
+                    y: r.top,
+                })
+            });
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -246,7 +306,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            relayout(hwnd);
+            relayout(hwnd, false);
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -939,7 +999,7 @@ impl Painter {
             "P épingler"
         };
         let h = self.text(
-            &format!("Ctrl+C copier le résumé · {pin} · Échap fermer"),
+            &format!("En-tête : déplacer · Ctrl+C copier · {pin} · Échap"),
             self.fonts.small,
             C_MUTED,
             x0,
