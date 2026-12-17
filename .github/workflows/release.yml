@@ -1,0 +1,40 @@
+name: Release
+
+# À chaque fusion dans main : si la version de Cargo.toml n'a pas encore de
+# release, on compile et on publie l'exe. Lien fixe vers la dernière version :
+# https://github.com/RynuX/audiopulse-tray/releases/latest/download/audiopulse-tray.exe
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: v
+        shell: bash
+        run: |
+          ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+          if gh release view "v$ver" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.v.outputs.exists == 'false'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.v.outputs.exists == 'false'
+      - name: Build
+        if: steps.v.outputs.exists == 'false'
+        run: cargo build --release
+      - name: Publish
+        if: steps.v.outputs.exists == 'false'
+        shell: bash
+        run: gh release create "${{ steps.v.outputs.tag }}" target/release/audiopulse-tray.exe --target "$GITHUB_SHA" --title "AudioPulse Tray ${{ steps.v.outputs.tag }}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

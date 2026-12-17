@@ -11,12 +11,18 @@ Il signale ce qui se passe entre deux étapes : **canaux fusionnés** (film 7.1 
 **son envoyé dans le vide** (canaux sans enceinte derrière), **upmix**, **bitstream** probable,
 **rééchantillonnage**, **silence**.
 
+## Télécharger
+
+Dernière version : [audiopulse-tray.exe](https://github.com/RynuX/audiopulse-tray/releases/latest/download/audiopulse-tray.exe)
+(toutes les versions : [Releases](https://github.com/RynuX/audiopulse-tray/releases)).
+L'exe n'est pas signé : SmartScreen demande « Informations complémentaires › Exécuter quand même ».
+
 ## Utilisation
 
 | Action | Effet |
 | --- | --- |
 | Survol de l'icône | Résumé en 3 ou 4 lignes |
-| Clic gauche | Fenêtre de détail (Échap ferme, Ctrl+C copie, P épingle) |
+| Clic gauche | Fenêtre de détail : se déplace en glissant l'en-tête, Échap ferme, Ctrl+C copie, P épingle |
 | Clic droit | Menu : détails, copier le résumé, source prioritaire, paramètres, lancer au démarrage, quitter |
 
 ### L'icône
