@@ -58,6 +58,9 @@ pub fn read_now() -> Option<Result<PlayerStatus, String>> {
 /// Transforme le fichier du module en état de lecteur, avec la piste choisie.
 pub fn parse_now(json: &str) -> Result<PlayerStatus, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if let Some(e) = v.get("error").and_then(Value::as_str) {
+        return Err(format!("erreur du script : {e}"));
+    }
     let mut st = vlc::parse_status(json)?;
     st.via = "module VLC".into();
     st.track_note = None;
@@ -131,6 +134,19 @@ pub fn installed() -> bool {
         && std::fs::read(&rc)
             .map(|b| is_enabled(&String::from_utf8_lossy(&b)))
             .unwrap_or(false)
+}
+
+/// Met à jour le script déjà installé s'il vient d'une version précédente
+/// d'AudioPulse (ne touche pas à vlcrc). Pris en compte au prochain
+/// lancement de VLC.
+pub fn refresh_script() {
+    let Some(script) = script_path() else { return };
+    match std::fs::read_to_string(&script) {
+        Ok(cur) if cur != SCRIPT => {
+            let _ = std::fs::write(&script, SCRIPT);
+        }
+        _ => {}
+    }
 }
 
 pub fn install() -> Result<(), String> {
@@ -322,6 +338,15 @@ mod tests {
         let j = NOW.replace("\"audio_es\":3", "\"audio_es\":-1");
         let s = parse_now(&j).unwrap();
         assert!(s.audio.is_empty());
+    }
+
+    #[test]
+    fn script_error_is_reported() {
+        let e = parse_now(r#"{"state":"error","error":"boom"}"#).unwrap_err();
+        assert!(e.contains("boom"));
+        // « starting » : VLC vient de lancer le module, rien ne joue encore.
+        let s = parse_now(r#"{"state":"starting"}"#).unwrap();
+        assert_eq!(s.state, PlayState::Stopped);
     }
 
     #[test]

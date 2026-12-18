@@ -189,6 +189,8 @@ pub struct AppActivity {
     /// Pic récent par canal du mixeur (ordre du masque Windows) : ce que
     /// cette appli remplit réellement. Vide si Windows ne le donne pas.
     pub channels: Vec<f32>,
+    /// Canaux actifs dans les ~20 dernières secondes (même ordre).
+    pub recent: Vec<bool>,
 }
 
 /// Ce que Windows rapporte (collecteur WASAPI).
@@ -199,6 +201,8 @@ pub struct WindowsAudio {
     pub mix: Option<SampleFormat>,
     /// Pic récent par canal du mixeur, dans l'ordre du masque.
     pub peaks: Vec<f32>,
+    /// Canaux de sortie actifs dans les ~20 dernières secondes.
+    pub recent: Vec<bool>,
     pub apps: Vec<AppActivity>,
     pub error: Option<String>,
 }

@@ -5,6 +5,7 @@
 // Hors Windows, seul le code testable est compilé : le reste paraît inutilisé.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod activity;
 mod analysis;
 mod channels;
 mod config;

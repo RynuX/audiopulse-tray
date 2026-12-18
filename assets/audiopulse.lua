@@ -95,16 +95,23 @@ local function write(s)
     os.rename(tmp, path)
 end
 
+-- VLC 3 n'a pas de vlc.misc.should_die() : à la fermeture, mwait lève
+-- l'erreur « Interrupted. », qu'on attrape pour sortir proprement.
 local last, last_write = nil, 0
-while not vlc.misc.should_die() do
+write('{"state":"starting"}')
+while true do
     local ok, s = pcall(snapshot)
-    if ok and s then
-        local now = os.time()
-        if s ~= last or now - last_write >= 2 then
-            write(s)
-            last, last_write = s, now
-        end
+    if not ok then
+        -- Erreur du script : on la publie pour qu'AudioPulse l'affiche.
+        s = '{"state":"error","error":' .. str(s) .. "}"
     end
-    vlc.misc.mwait(vlc.misc.mdate() + 500000)
+    local now = os.time()
+    if s ~= last or now - last_write >= 2 then
+        write(s)
+        last, last_write = s, now
+    end
+    if not pcall(vlc.misc.mwait, vlc.misc.mdate() + 500000) then
+        break
+    end
 end
 os.remove(path)

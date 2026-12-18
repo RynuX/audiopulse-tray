@@ -133,6 +133,7 @@ pub fn run() {
         }
         let _mutex = mutex;
         std::thread::spawn(update::cleanup_old);
+        std::thread::spawn(vlc_module::refresh_script);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let config_path = config::default_path();
@@ -863,6 +864,7 @@ fn collector(
     let mut last_sound = Instant::now();
     let mut media_cache: MediaCache = None;
     let mut tracker = Tracker::default();
+    let mut memory = crate::activity::Memory::default();
     let mut notify_id: u64 = 0;
 
     loop {
@@ -905,11 +907,24 @@ fn collector(
                     w.refresh_device();
                     w.refresh_sessions();
                     let (peaks, apps) = w.take_peaks();
+                    // Mémoire courte : canaux utilisés sur les ~20 dernières secondes.
+                    let now = Instant::now();
+                    let th = analysis::ACTIVE_THRESHOLD;
+                    let recent = memory.observe("", &peaks, th, now);
+                    let mut apps = apps;
+                    for a in &mut apps {
+                        if !a.channels.is_empty() {
+                            a.recent = memory.observe(&a.name, &a.channels, th, now);
+                        }
+                    }
+                    let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+                    memory.retain(&names);
                     WindowsAudio {
                         device_name: w.device_name.clone(),
                         device_id: w.device_id.clone(),
                         mix: w.mix.clone(),
                         peaks,
+                        recent,
                         apps,
                         error: w.error.clone(),
                     }
