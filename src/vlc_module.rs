@@ -76,20 +76,39 @@ pub fn parse_now(json: &str) -> Result<PlayerStatus, String> {
         .unwrap_or("")
         .trim()
         .to_string();
+    let labels: Vec<String> = v
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|x| x.as_str().unwrap_or("").trim().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
     let total = st.audio.len();
+    // Noms donnés par VLC (« Surround 7.1 - [Anglais] ») quand ils
+    // correspondent un pour un aux pistes lues dans les infos du média.
+    if labels.len() == total {
+        for (a, l) in st.audio.iter_mut().zip(&labels) {
+            if !l.is_empty() {
+                a.name = l.clone();
+            }
+        }
+    }
     if es < 0 {
-        st.audio.clear();
+        st.active = None;
         st.track_note = Some("Piste audio désactivée dans VLC".into());
+        st.audio.clear();
         return Ok(st);
     }
     if index >= 0 && (index as usize) < total {
-        let mut chosen = st.audio.swap_remove(index as usize);
-        if chosen.language.is_none() && !label.is_empty() {
-            chosen.language = Some(label.clone());
+        let i = index as usize;
+        if st.audio[i].language.is_none() && !label.is_empty() {
+            st.audio[i].language = Some(label.clone());
         }
-        st.audio = vec![chosen];
+        st.active = Some(i);
         if total > 1 {
-            st.track_note = Some(format!("piste {} sur {total} choisie dans VLC", index + 1));
+            st.track_note = Some(format!("piste {} sur {total} choisie dans VLC", i + 1));
         }
     } else if total > 1 {
         st.track_note = Some(format!(
@@ -270,7 +289,7 @@ mod tests {
     use crate::channels::{MASK_5_1, MASK_7_1, MASK_STEREO};
     use crate::model::Codec;
 
-    const NOW: &str = r#"{"state":"playing","audio_es":3,"selected_index":1,"selected_label":"Piste 2 - [Anglais]",
+    const NOW: &str = r#"{"state":"playing","audio_es":3,"selected_index":1,"selected_label":"Piste 2 - [Anglais]","labels":["VF 2.0 - [Français]","VO 7.1 - [Anglais]","Commentaires - [Anglais]"],
       "information":{"category":{
         "meta":{"filename":"film.mkv"},
         "Flux 0":{"Type":"Vidéo","Codec":"H264 - MPEG-4 AVC (part 10) (h264)"},
@@ -284,10 +303,12 @@ mod tests {
         let s = parse_now(NOW).unwrap();
         assert_eq!(s.via, "module VLC");
         assert_eq!(s.state, PlayState::Playing);
-        assert_eq!(s.audio.len(), 1);
-        assert_eq!(s.audio[0].codec, Codec::Dts);
+        assert_eq!(s.audio.len(), 3);
+        assert_eq!(s.active, Some(1));
+        let a = s.main_audio().unwrap();
+        assert_eq!(a.codec, Codec::Dts);
         assert_eq!(
-            s.audio[0].channel_mask.map(|m| m.count_ones()),
+            a.channel_mask.map(|m| m.count_ones()),
             Some(MASK_7_1.count_ones())
         );
         assert_eq!(

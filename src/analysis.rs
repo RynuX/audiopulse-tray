@@ -573,6 +573,44 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         summary.push_str(&format!("! {w}\n"));
     }
 
+    // ---- Pistes du média ------------------------------------------------------
+    let tracks: Vec<TrackRow> = match &source {
+        Some(src) if src.status.audio.len() > 1 || src.status.active.is_some() => {
+            let st = src.status;
+            st.audio
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let mut label = a.name.trim().to_string();
+                    if label.is_empty()
+                        || label.starts_with("Stream ")
+                        || label.starts_with("Flux ")
+                    {
+                        label = match &a.language {
+                            Some(l) => format!("Piste {} · {l}", i + 1),
+                            None => format!("Piste {}", i + 1),
+                        };
+                    }
+                    let mut d = a.codec.display();
+                    if let Some(m) = a.channel_mask {
+                        d.push(' ');
+                        d.push_str(&Layout::from_mask(m).label());
+                    }
+                    if let Some(sr) = a.sample_rate {
+                        d.push_str(&format!(" · {}", khz(sr)));
+                    }
+                    TrackRow {
+                        label,
+                        detail: d,
+                        active: st.active == Some(i),
+                        assumed: st.active.is_none() && i == 0,
+                    }
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+
     // ---- Plan de la pièce -----------------------------------------------------
     let level_of = |bit: u32| -> f32 {
         let i = out_pos.iter().position(|b| *b == bit);
@@ -646,6 +684,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         status_line,
         stages,
         map,
+        tracks,
         room,
         room_title,
         declared_label: declared.map(|d| d.label()),
@@ -759,6 +798,7 @@ mod tests {
             exe_prefix: "vlc".into(),
             via: "HTTP".into(),
             track_note: None,
+            active: None,
             state: PlayState::Playing,
             title: Some("film.mkv".into()),
             audio: vec![AudioStream {
@@ -1016,6 +1056,28 @@ mod tests {
         );
         assert!(!s.partial);
         assert!(s.stages[0].sub.contains("Installer le module VLC"));
+    }
+
+    #[test]
+    fn track_list_marks_played_track() {
+        let cfg = Config::default();
+        let mut v = vlc(Codec::Ac3, MASK_STEREO, 48000);
+        if let PlayerProbe::Ok(st) = &mut v[0] {
+            let mut vo = st.audio[0].clone();
+            vo.codec = Codec::Dts;
+            vo.channel_mask = Some(MASK_7_1);
+            vo.name = "VO 7.1 - [Anglais]".into();
+            st.audio.push(vo);
+            st.active = Some(1);
+        }
+        let w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]);
+        let s = run(&cfg, &v, &w);
+        assert_eq!(s.tracks.len(), 2);
+        assert!(!s.tracks[0].active && s.tracks[1].active);
+        assert_eq!(s.tracks[1].detail, "DTS 7.1 · 48 kHz");
+        assert_eq!(s.tracks[0].label, "Piste 1 · French");
+        // La piste jouée (7.1) pilote l'analyse : fusion vers le 5.1.
+        assert_eq!(s.situation, Situation::Merged);
     }
 
     #[test]

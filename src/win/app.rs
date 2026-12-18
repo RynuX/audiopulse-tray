@@ -1059,6 +1059,7 @@ fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {
         title: vars.file.clone(),
         audio: Vec::new(),
         track_note: None,
+        active: None,
     };
     if vars.state == PlayState::Stopped {
         return PlayerProbe::Ok(status);
