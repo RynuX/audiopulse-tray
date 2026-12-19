@@ -49,6 +49,7 @@ struct Source<'a> {
     bit_depth: Option<u32>,
     rate_mode: Option<RateMode>,
     decoded_mask: Option<u32>,
+    decoded_rate: Option<u32>,
 }
 
 pub fn khz(hz: u32) -> String {
@@ -140,6 +141,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             bit_depth: a.bit_depth,
             rate_mode: a.rate_mode,
             decoded_mask: a.decoded_mask,
+            decoded_rate: a.decoded_rate,
         })
     });
     let playing = source
@@ -406,11 +408,27 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 let src_l = source_mask
                     .map(|m| Layout::from_mask(m).label())
                     .unwrap_or_default();
+                let by = if source.as_ref().is_some_and(|s| s.decoded_mask.is_some()) {
+                    source
+                        .as_ref()
+                        .map(|s| s.status.player.clone())
+                        .unwrap_or_default()
+                } else {
+                    "Windows".to_string()
+                };
+                let routes = merged
+                    .iter()
+                    .map(|b| {
+                        let to = channels::merge_targets(*b, out_mask);
+                        format!("{} → {}", channels::short_name(*b), names(&to))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 arrow2.push((
                     format!(
-                        "Downmix {src_l} → {} : {} fusionnés",
+                        "Downmix {src_l} → {} par {by} : {routes}, ajoutés à environ −3 dB \
+                         pour ne pas saturer",
                         out_layout.label(),
-                        names(&merged)
                     ),
                     Tone::Warn,
                 ));
@@ -421,23 +439,39 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             if let (Some(sm), Some(dm)) =
                 (source_mask, source.as_ref().and_then(|s| s.decoded_mask))
             {
-                arrow2.push((
-                    format!(
-                        "{} mixe lui-même {} → {}",
-                        source
-                            .as_ref()
-                            .map(|s| s.status.player.as_str())
-                            .unwrap_or("Le lecteur"),
-                        Layout::from_mask(sm).label(),
-                        Layout::from_mask(dm).label()
-                    ),
-                    Tone::Warn,
-                ));
+                // Le lecteur change lui-même le nombre de canaux.
+                if sm != dm {
+                    arrow2.push((
+                        format!(
+                            "{} mixe lui-même {} → {}",
+                            source
+                                .as_ref()
+                                .map(|s| s.status.player.as_str())
+                                .unwrap_or("Le lecteur"),
+                            Layout::from_mask(sm).label(),
+                            Layout::from_mask(dm).label()
+                        ),
+                        Tone::Warn,
+                    ));
+                }
             }
             if let Some(sr) = source.as_ref().and_then(|s| s.sample_rate) {
                 if sr != mix.sample_rate {
+                    // Le lecteur a déjà changé la fréquence ? Sinon c'est le
+                    // mixeur de Windows, réglé sur sa propre fréquence.
+                    let by = match source.as_ref().and_then(|s| s.decoded_rate) {
+                        Some(d) if d == mix.sample_rate => source
+                            .as_ref()
+                            .map(|s| s.status.player.clone())
+                            .unwrap_or_default(),
+                        _ => "Windows (fréquence du mixeur)".to_string(),
+                    };
                     arrow2.push((
-                        format!("Rééchantillonné {} → {}", khz(sr), khz(mix.sample_rate)),
+                        format!(
+                            "Rééchantillonné par {by} : {} → {}",
+                            khz(sr),
+                            khz(mix.sample_rate)
+                        ),
                         Tone::Warn,
                     ));
                 }
@@ -933,7 +967,15 @@ mod tests {
         );
         assert_eq!(s.situation, Situation::Merged);
         assert!(s.tooltip.contains("↓ BL, BR fusionnés"), "{}", s.tooltip);
-        assert_eq!(s.stages[1].arrow.as_ref().unwrap().1, Tone::Warn);
+        let arrow = s.stages[1].arrow.as_ref().unwrap();
+        assert_eq!(arrow.1, Tone::Warn);
+        assert!(
+            arrow
+                .0
+                .contains("par Windows : BL → SL, BR → SR, ajoutés à environ −3 dB"),
+            "{}",
+            arrow.0
+        );
     }
 
     #[test]

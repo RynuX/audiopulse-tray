@@ -86,8 +86,6 @@ mod mkv {
     const SIMPLE_BLOCK: u32 = 0xA3;
     const BLOCK_GROUP: u32 = 0xA0;
     const BLOCK: u32 = 0xA1;
-    /// Données lues au début du premier cluster pour trouver une trame par piste.
-    const CLUSTER_PEEK: usize = 4 * 1024 * 1024;
 
     pub struct RawTrack {
         pub stream: AudioStream,
@@ -371,12 +369,7 @@ mod mkv {
             apply_tags(&mut tracks, t);
         }
         if let Some(c) = cluster_pos {
-            let mut buf = vec![0u8; CLUSTER_PEEK];
-            if f.seek(SeekFrom::Start(c)).is_ok() {
-                let n = read_up_to(f, &mut buf);
-                buf.truncate(n);
-                apply_frames(&mut tracks, &buf);
-            }
+            scan_frames(f, c, &mut tracks);
         }
         finish(tracks)
     }
@@ -388,17 +381,6 @@ mod mkv {
             return Err("index Matroska incohérent".into());
         }
         read_elem(f, &e)
-    }
-
-    fn read_up_to(f: &mut impl Read, buf: &mut [u8]) -> usize {
-        let mut n = 0;
-        while n < buf.len() {
-            match f.read(&mut buf[n..]) {
-                Ok(0) | Err(_) => break,
-                Ok(k) => n += k,
-            }
-        }
-        n
     }
 
     /// Étiquettes de statistiques de mkvmerge : « BPS » = débit moyen (bit/s).
@@ -447,61 +429,88 @@ mod mkv {
         }
     }
 
-    /// Première trame de chaque piste audio dans le début du premier cluster.
-    fn apply_frames(tracks: &mut [RawTrack], cluster: &[u8]) {
-        let mut seen: Vec<u64> = Vec::new();
-        let mut handle = |block: &[u8], tracks: &mut [RawTrack]| {
-            let mut c = std::io::Cursor::new(block);
-            let Some((num, _, _)) = vint(&mut c, false) else {
-                return;
-            };
-            if seen.contains(&num) {
-                return;
-            }
-            let hdr = c.position() as usize + 3;
-            let Some(payload) = block.get(hdr..) else {
-                return;
-            };
-            let Some(t) = tracks.iter_mut().find(|t| t.number == num) else {
-                return;
-            };
-            seen.push(num);
-            if let Some(info) = crate::bitstream::analyze(&t.stream.codec, payload) {
-                if let Some(c) = info.codec {
-                    // DTS « simple » dont la trame porte une extension : DTS-HD.
-                    if t.stream.codec == Codec::Dts && c == Codec::DtsHd {
-                        t.stream.codec = c;
-                    }
-                }
-                if info.mode.is_some() {
-                    t.stream.rate_mode = info.mode;
-                }
-                if info.immersive.is_some() {
-                    t.stream.immersive = info.immersive;
-                }
-                // La résolution écrite dans le flux prime sur celle du conteneur.
-                if info.bit_depth.is_some() {
-                    t.stream.bit_depth = info.bit_depth;
-                }
-                // Débit nominal de la trame (exact pour un flux constant),
-                // sinon on garde le débit moyen des statistiques.
-                let nominal = info.mode == Some(crate::model::RateMode::Cbr) && info.kbps.is_some();
-                if nominal || t.stream.bitrate_kbps.is_none() {
-                    t.stream.bitrate_kbps = info.kbps.or(t.stream.bitrate_kbps);
-                }
-            }
+    /// Analyse un bloc (SimpleBlock ou Block) si c'est la première trame
+    /// vue de sa piste.
+    fn frame_into(tracks: &mut [RawTrack], seen: &mut Vec<u64>, block: &[u8]) {
+        let mut c = std::io::Cursor::new(block);
+        let Some((num, _, _)) = vint(&mut c, false) else {
+            return;
         };
-        for (id, d) in children(cluster) {
-            match id {
-                SIMPLE_BLOCK => handle(d, tracks),
-                BLOCK_GROUP => {
-                    for (bid, bd) in children(d) {
-                        if bid == BLOCK {
-                            handle(bd, tracks);
+        if seen.contains(&num) {
+            return;
+        }
+        let hdr = c.position() as usize + 3;
+        let Some(payload) = block.get(hdr..) else {
+            return;
+        };
+        let Some(t) = tracks.iter_mut().find(|t| t.number == num) else {
+            return;
+        };
+        seen.push(num);
+        if let Some(info) = crate::bitstream::analyze(&t.stream.codec, payload) {
+            if let Some(c) = info.codec {
+                // DTS « simple » dont la trame porte une extension : DTS-HD.
+                if t.stream.codec == Codec::Dts && c == Codec::DtsHd {
+                    t.stream.codec = c;
+                }
+            }
+            if info.mode.is_some() {
+                t.stream.rate_mode = info.mode;
+            }
+            if info.immersive.is_some() {
+                t.stream.immersive = info.immersive;
+            }
+            // La résolution écrite dans le flux prime sur celle du conteneur.
+            if info.bit_depth.is_some() {
+                t.stream.bit_depth = info.bit_depth;
+            }
+            // Débit nominal de la trame (exact pour un flux constant),
+            // sinon on garde le débit moyen des statistiques.
+            let nominal = info.mode == Some(crate::model::RateMode::Cbr) && info.kbps.is_some();
+            if nominal || t.stream.bitrate_kbps.is_none() {
+                t.stream.bitrate_kbps = info.kbps.or(t.stream.bitrate_kbps);
+            }
+        }
+    }
+
+    /// Parcourt les clusters depuis le fichier, en sautant les gros blocs
+    /// (images vidéo) sans les lire, jusqu'à une trame par piste audio.
+    fn scan_frames(f: &mut (impl Read + Seek), start: u64, tracks: &mut [RawTrack]) {
+        const MAX_BLOCK: u64 = 512 * 1024;
+        const MAX_SPAN: u64 = 512 * 1024 * 1024;
+        let mut seen: Vec<u64> = Vec::new();
+        let mut pos = start;
+        for _ in 0..20_000 {
+            if seen.len() >= tracks.len() || pos > start + MAX_SPAN {
+                break;
+            }
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                break;
+            }
+            let Some(e) = header(f) else { break };
+            match (e.id, e.size) {
+                // Cluster (taille connue ou non) : on descend dedans.
+                (CLUSTER, _) => pos = e.data_start,
+                (SIMPLE_BLOCK | BLOCK_GROUP, Some(size)) => {
+                    if size <= MAX_BLOCK {
+                        let mut d = vec![0u8; size as usize];
+                        if f.read_exact(&mut d).is_err() {
+                            break;
+                        }
+                        if e.id == SIMPLE_BLOCK {
+                            frame_into(tracks, &mut seen, &d);
+                        } else {
+                            for (bid, bd) in children(&d) {
+                                if bid == BLOCK {
+                                    frame_into(tracks, &mut seen, bd);
+                                }
+                            }
                         }
                     }
+                    pos = e.data_start + size;
                 }
-                _ => {}
+                (_, Some(size)) => pos = e.data_start + size,
+                (_, None) => break,
             }
         }
     }

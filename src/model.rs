@@ -162,7 +162,9 @@ impl Codec {
             | "u8" | "pcm" | "twos" | "sowt" | "fl32" => Codec::Pcm,
             "h264" | "avc1" | "hevc" | "h265" | "hev1" | "hvc1" | "vp9" | "vp90" | "av01"
             | "mpgv" | "mp4v" | "wvc1" | "subt" | "ssa" | "tx3g" | "spu" | "dvbs" | "pgs"
-            | "vc1" => Codec::NotAudio,
+            | "vc1" | "bdpg" | "dvbt" | "webv" | "wvtt" | "ttml" | "c608" | "c708" | "scte" => {
+                Codec::NotAudio
+            }
             other => Codec::Unknown(other.to_string()),
         }
     }
