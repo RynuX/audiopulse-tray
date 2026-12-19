@@ -181,7 +181,8 @@ mod mkv {
             "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => Codec::Ac3,
             "A_EAC3" => Codec::Eac3,
             "A_DTS" => Codec::Dts,
-            "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => Codec::DtsHd,
+            "A_DTS/EXPRESS" => Codec::DtsHd,
+            "A_DTS/LOSSLESS" => Codec::DtsHdMa,
             "A_TRUEHD" | "A_MLP" => Codec::TrueHd,
             "A_FLAC" => Codec::Flac,
             "A_OPUS" => Codec::Opus,
@@ -266,6 +267,7 @@ mod mkv {
                 Codec::Ac3
                     | Codec::Eac3
                     | Codec::Dts
+                    | Codec::DtsCore
                     | Codec::Aac
                     | Codec::Mp3
                     | Codec::Opus
@@ -450,7 +452,7 @@ mod mkv {
         if let Some(info) = crate::bitstream::analyze(&t.stream.codec, payload) {
             if let Some(c) = info.codec {
                 // DTS « simple » dont la trame porte une extension : DTS-HD.
-                if t.stream.codec == Codec::Dts && c == Codec::DtsHd {
+                if t.stream.codec.is_dts() && c.is_dts() {
                     t.stream.codec = c;
                 }
             }
@@ -719,7 +721,8 @@ mod mp4 {
                         .and_then(|c| mask_for(Some(c))),
                 ),
                 "dtsc" | "dtse" => (Codec::Dts, None),
-                "dtsh" | "dtsl" | "dtsx" => (Codec::DtsHd, None),
+                "dtsh" | "dtsx" => (Codec::DtsHd, None),
+                "dtsl" => (Codec::DtsHdMa, None),
                 "mlpa" => (Codec::TrueHd, None),
                 "flac" => (Codec::Flac, None),
                 "opus" => (Codec::Opus, None),
@@ -891,7 +894,7 @@ mod tests {
         );
         let m = inspect_bytes(file).unwrap();
         assert_eq!(m.tracks.len(), 2);
-        assert_eq!(m.tracks[0].codec, Codec::DtsHd);
+        assert_eq!(m.tracks[0].codec, Codec::DtsHdMa);
         assert_eq!(m.tracks[0].channel_mask, Some(MASK_7_1));
         assert_eq!(m.tracks[0].sample_rate, Some(48000));
         assert_eq!(m.tracks[0].language.as_deref(), Some("fre"));

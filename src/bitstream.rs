@@ -56,7 +56,8 @@ pub struct FrameInfo {
 /// Mode de débit propre au format, quand il ne dépend pas de l'encodeur.
 pub fn mode_of(codec: &Codec) -> Option<RateMode> {
     match codec {
-        Codec::Ac3 | Codec::Eac3 | Codec::Dts => Some(RateMode::Cbr),
+        Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::DtsCore => Some(RateMode::Cbr),
+        Codec::DtsHdMa => Some(RateMode::Vbr),
         Codec::TrueHd | Codec::Flac | Codec::Alac | Codec::Opus | Codec::Vorbis => {
             Some(RateMode::Vbr)
         }
@@ -270,16 +271,16 @@ pub fn dts(payload: &[u8]) -> Option<FrameInfo> {
     if core.is_none() && hd.is_none() {
         return None;
     }
-    let core_kbps = core.and_then(|c| {
-        let h = payload.get(c..c + 10)?;
-        // 32 bits de synchro puis FTYPE(1) SHORT(5) CPF(1) NBLKS(7) FSIZE(14)
-        // AMODE(6) SFREQ(4) RATE(5) : RATE commence au bit 70.
-        let bits = u64::from_be_bytes(h[2..10].try_into().ok()?);
-        let rate = ((bits >> (64 - (70 - 16) - 5)) & 0x1F) as usize;
-        DTS_KBPS.get(rate).copied()
-    });
-    let codec = if hd.is_some() {
+    let core_kbps = core.and_then(|c| core_rate(&payload[c..]));
+    // Avec extension sans perte : DTS-HD MA. Un cœur seul à 1509 kb/s est
+    // celui d'une piste DTS-HD dont on a retiré les extensions ; le DTS
+    // « classique » des disques est à 1536 (ou 768) kb/s.
+    let codec = if xll.is_some() {
+        Codec::DtsHdMa
+    } else if hd.is_some() {
         Codec::DtsHd
+    } else if core_kbps.is_some_and(|k| (1500..=1520).contains(&k)) {
+        Codec::DtsCore
     } else {
         Codec::Dts
     };
@@ -300,6 +301,27 @@ pub fn dts(payload: &[u8]) -> Option<FrameInfo> {
         immersive,
         bit_depth,
     })
+}
+
+/// Débit réel du cœur DTS, d'après la taille de trame (FSIZE), le nombre
+/// de blocs (NBLKS) et la fréquence (SFREQ) ; repli sur le code RATE.
+fn core_rate(core: &[u8]) -> Option<u32> {
+    let mut b = Bits::new(core);
+    b.skip(32 + 1 + 5 + 1)?; // synchro, FTYPE, SHORT, CPF
+    let nblks = b.get(7)? + 1;
+    let fsize = b.get(14)? + 1;
+    b.skip(6)?; // AMODE
+    let sfreq = b.get(4)? as usize;
+    let rate = b.get(5)? as usize;
+    const SFREQ: [u32; 16] = [
+        0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 0, 0,
+    ];
+    let hz = SFREQ[sfreq];
+    if hz > 0 && nblks >= 5 && fsize >= 96 {
+        let bps = fsize as u64 * 8 * hz as u64 / (nblks as u64 * 32);
+        return Some(((bps + 500) / 1000) as u32);
+    }
+    DTS_KBPS.get(rate).copied()
 }
 
 /// Résolution PCM du premier jeu de canaux de l'extension XLL (DTS-HD MA).
@@ -374,7 +396,7 @@ pub fn truehd(payload: &[u8]) -> Option<FrameInfo> {
 pub fn analyze(codec: &Codec, payload: &[u8]) -> Option<FrameInfo> {
     match codec {
         Codec::Ac3 | Codec::Eac3 => dolby(payload),
-        Codec::Dts | Codec::DtsHd => dts(payload),
+        Codec::Dts | Codec::DtsCore | Codec::DtsHd | Codec::DtsHdMa => dts(payload),
         Codec::TrueHd => truehd(payload),
         _ => None,
     }
@@ -439,7 +461,7 @@ mod tests {
         // Ajout d'une extension DTS-HD avec XLL : MA, sans perte, VBR.
         h.extend([0x64, 0x58, 0x20, 0x25, 0, 0, 0x41, 0xA2, 0x95, 0x47]);
         let i = dts(&h).unwrap();
-        assert_eq!(i.codec, Some(Codec::DtsHd));
+        assert_eq!(i.codec, Some(Codec::DtsHdMa));
         assert!(i.lossless);
         assert_eq!(i.mode, Some(RateMode::Vbr));
         assert_eq!(i.kbps, None);
@@ -563,6 +585,34 @@ mod tests {
         }
         out.extend(xll);
         out
+    }
+
+    /// En-tête de cœur DTS 48 kHz, 16 blocs (512 échantillons), `fsize` octets.
+    fn dts_core(fsize: u32) -> Vec<u8> {
+        let mut w = W::default();
+        w.put(32, 0x7FFE_8001).put(1, 1).put(5, 31).put(1, 0);
+        w.put(7, 15)
+            .put(14, fsize - 1)
+            .put(6, 9)
+            .put(4, 13)
+            .put(5, 24);
+        w.bytes(16)
+    }
+
+    #[test]
+    fn dts_core_vs_classic() {
+        // Cœur d'un DTS-HD MA : 2012 octets → 1509 kb/s, « DTS Core ».
+        let core = dts(&dts_core(2012)).unwrap();
+        assert_eq!(core.kbps, Some(1509));
+        assert_eq!(core.codec, Some(Codec::DtsCore));
+        // DTS classique à pleine vitesse : 2048 octets → 1536 kb/s.
+        let full = dts(&dts_core(2048)).unwrap();
+        assert_eq!(full.kbps, Some(1536));
+        assert_eq!(full.codec, Some(Codec::Dts));
+        // Le même cœur suivi d'une extension XLL : DTS-HD MA.
+        let mut ma = dts_core(2012);
+        ma.extend([0x64, 0x58, 0x20, 0x25, 0, 0, 0x41, 0xA2, 0x95, 0x47]);
+        assert_eq!(dts(&ma).unwrap().codec, Some(Codec::DtsHdMa));
     }
 
     #[test]

@@ -124,7 +124,11 @@ pub enum Codec {
     Ac3,
     Eac3,
     Dts,
+    /// Cœur DTS d'une piste DTS-HD (1509 kb/s), sans ses extensions.
+    DtsCore,
     DtsHd,
+    /// DTS-HD avec extension sans perte (XLL).
+    DtsHdMa,
     TrueHd,
     Aac,
     Flac,
@@ -169,6 +173,13 @@ impl Codec {
         }
     }
 
+    pub fn is_dts(&self) -> bool {
+        matches!(
+            self,
+            Codec::Dts | Codec::DtsCore | Codec::DtsHd | Codec::DtsHdMa
+        )
+    }
+
     pub fn is_audio(&self) -> bool {
         !matches!(self, Codec::NotAudio)
     }
@@ -177,7 +188,13 @@ impl Codec {
     pub fn is_bitstreamable(&self) -> bool {
         matches!(
             self,
-            Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::DtsHd | Codec::TrueHd
+            Codec::Ac3
+                | Codec::Eac3
+                | Codec::Dts
+                | Codec::DtsCore
+                | Codec::DtsHd
+                | Codec::DtsHdMa
+                | Codec::TrueHd
         )
     }
 
@@ -188,7 +205,9 @@ impl Codec {
             Codec::Ac3 => "Dolby Digital (AC3)".into(),
             Codec::Eac3 => "Dolby Digital Plus (E-AC3)".into(),
             Codec::Dts => "DTS".into(),
+            Codec::DtsCore => "DTS Core".into(),
             Codec::DtsHd => "DTS-HD".into(),
+            Codec::DtsHdMa => "DTS-HD Master Audio".into(),
             Codec::TrueHd => "Dolby TrueHD".into(),
             Codec::Aac => "AAC".into(),
             Codec::Flac => "FLAC".into(),
@@ -209,6 +228,7 @@ impl Codec {
             Codec::Ac3 => "Dolby Digital".into(),
             Codec::Eac3 => "Dolby Digital Plus".into(),
             Codec::TrueHd => "Dolby TrueHD".into(),
+            Codec::DtsHdMa => "DTS-HD MA".into(),
             other => other.display(),
         }
     }

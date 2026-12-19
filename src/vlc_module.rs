@@ -171,7 +171,8 @@ pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
         if family(&f.codec) != family(&a.codec) {
             continue;
         }
-        if a.codec == crate::model::Codec::Dts && f.codec == crate::model::Codec::DtsHd {
+        // Le fichier précise le DTS (cœur, HD, MA) que VLC nomme « dts ».
+        if a.codec.is_dts() && f.codec.is_dts() && a.codec != f.codec {
             a.codec = f.codec.clone();
         }
         // Le fichier donne le débit nominal (CBR) ou moyen : plus fiable que
@@ -208,7 +209,7 @@ fn family(c: &crate::model::Codec) -> u8 {
     use crate::model::Codec::*;
     match c {
         Ac3 | Eac3 => 1,
-        Dts | DtsHd => 2,
+        Dts | DtsCore | DtsHd | DtsHdMa => 2,
         TrueHd => 3,
         Aac => 4,
         Flac => 5,
