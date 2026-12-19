@@ -5,20 +5,33 @@
 //! initialisé en MTA (`CoInitializeEx(COINIT_MULTITHREADED)`) par l'appelant.
 //! Aucune n'est partagée avec le thread de l'interface.
 
+use super::loopback::Loopback;
 use super::process;
-use crate::model::{AppActivity, SampleFormat};
-use windows::core::Interface;
+use crate::model::{AppActivity, SampleFormat, Spatial, SpatialRender};
+use crate::surround::SurroundReport;
+use std::time::{Duration, Instant};
+use windows::core::{Interface, HSTRING};
+use windows::Media::Audio::{SpatialAudioDeviceConfiguration, SpatialAudioFormatSubtype};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, AudioSessionStateExpired, IAudioClient, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    PKEY_AudioEndpoint_PhysicalSpeakers, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
-use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::System::Com::StructuredStorage::{
+    PropVariantToStringAlloc, PropVariantToUInt32,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
+use windows::Win32::System::Variant::VT_EMPTY;
+
+/// Délai avant de rouvrir la capture après un refus (mode exclusif…).
+const LOOPBACK_RETRY: Duration = Duration::from_secs(5);
+/// Fréquence de relecture du format d'audio spatial.
+const SPATIAL_EVERY: Duration = Duration::from_secs(5);
 
 struct Session {
     pid: u32,
@@ -40,6 +53,10 @@ pub struct Wasapi {
     peak_acc: Vec<f32>,
     sessions: Vec<Session>,
     pub error: Option<String>,
+    loopback: Option<Loopback>,
+    loopback_retry: Option<Instant>,
+    spatial: Option<Spatial>,
+    spatial_at: Option<Instant>,
 }
 
 impl Wasapi {
@@ -56,6 +73,10 @@ impl Wasapi {
             peak_acc: Vec::new(),
             sessions: Vec::new(),
             error: None,
+            loopback: None,
+            loopback_retry: None,
+            spatial: None,
+            spatial_at: None,
         };
         w.refresh_device();
         Ok(w)
@@ -72,6 +93,7 @@ impl Wasapi {
             Ok(d) => d,
             Err(e) => {
                 self.device = None;
+                self.loopback = None;
                 self.meter = None;
                 self.mix = None;
                 self.sessions.clear();
@@ -95,12 +117,16 @@ impl Wasapi {
                 if self.mix.as_ref() != Some(&fmt) {
                     self.peak_acc = vec![0.0; fmt.channels as usize];
                     self.mix = Some(fmt);
+                    self.loopback = None;
                 }
             }
             return;
         }
 
         self.error = None;
+        self.loopback = None;
+        self.loopback_retry = None;
+        self.spatial_at = None;
         self.device_id = id;
         self.device_name = friendly_name(&dev).unwrap_or_else(|| "Sortie audio".into());
         self.mix = read_mix_format(&dev);
@@ -180,6 +206,13 @@ impl Wasapi {
 
     /// Échantillonne les niveaux (appelé ~10 fois par seconde) et garde le max.
     pub fn sample(&mut self) {
+        if let Some(lb) = self.loopback.as_mut() {
+            if lb.drain().is_err() {
+                // Périphérique changé ou pris en mode exclusif.
+                self.loopback = None;
+                self.loopback_retry = Some(Instant::now() + LOOPBACK_RETRY);
+            }
+        }
         if let Some(m) = &self.meter {
             if self.peak_acc.is_empty() {
                 return;
@@ -243,6 +276,122 @@ impl Wasapi {
         }
         (peaks, apps)
     }
+}
+
+impl Wasapi {
+    /// Ouvre ou ferme la capture de la sortie (analyse des copies entre canaux).
+    pub fn set_loopback(&mut self, want: bool) {
+        if !want {
+            self.loopback = None;
+            return;
+        }
+        if self.loopback.is_some() {
+            return;
+        }
+        if self.loopback_retry.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let Some(dev) = &self.device else { return };
+        self.loopback = Loopback::open(dev);
+        if self.loopback.is_none() {
+            self.loopback_retry = Some(Instant::now() + LOOPBACK_RETRY);
+        }
+    }
+
+    pub fn surround_report(&self) -> Option<SurroundReport> {
+        self.loopback.as_ref().map(|l| l.analyzer.report())
+    }
+
+    /// Oublie l'analyse en cours (nouveau fichier, nouvelle appli).
+    pub fn reset_surround(&mut self) {
+        if let Some(l) = self.loopback.as_mut() {
+            l.analyzer.reset();
+        }
+    }
+
+    /// Une appli tient-elle la sortie en mode exclusif ? On tente d'ouvrir
+    /// un flux partagé (sans le démarrer) : Windows le refuse alors avec
+    /// `AUDCLNT_E_DEVICE_IN_USE`.
+    pub fn exclusive_in_use(&self) -> Option<bool> {
+        let dev = self.device.as_ref()?;
+        unsafe {
+            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
+            let p = client.GetMixFormat().ok()?;
+            if p.is_null() {
+                return None;
+            }
+            let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, p, None);
+            CoTaskMemFree(Some(p as *const _));
+            match r {
+                Ok(()) => Some(false),
+                Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => Some(true),
+                Err(_) => None,
+            }
+        }
+    }
+
+    /// Enceintes cochées dans « Configurer les haut-parleurs » de Windows.
+    pub fn physical_speakers(&self) -> Option<u32> {
+        let dev = self.device.as_ref()?;
+        unsafe {
+            let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+            let pv = store.GetValue(&PKEY_AudioEndpoint_PhysicalSpeakers).ok()?;
+            if pv.vt() == VT_EMPTY {
+                return None;
+            }
+            PropVariantToUInt32(&pv).ok().filter(|m| *m != 0)
+        }
+    }
+
+    /// Format d'audio spatial actif sur la sortie (relu toutes les 5 s).
+    pub fn spatial(&mut self) -> Option<Spatial> {
+        if self.spatial_at.is_some_and(|t| t.elapsed() < SPATIAL_EVERY) {
+            return self.spatial.clone();
+        }
+        self.spatial_at = Some(Instant::now());
+        self.spatial = read_spatial(&self.device_id);
+        self.spatial.clone()
+    }
+}
+
+/// Lit le format d'audio spatial par l'API WinRT (Windows 10 1903 et plus).
+fn read_spatial(device_id: &str) -> Option<Spatial> {
+    if device_id.is_empty() {
+        return None;
+    }
+    // Chemin d'interface du point de terminaison MMDevice (classe audio
+    // de rendu e6327cad…), attendu par `GetForDeviceId`.
+    let path = format!(r"\\?\SWD#MMDEVAPI#{device_id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}");
+    let cfg = SpatialAudioDeviceConfiguration::GetForDeviceId(&HSTRING::from(path)).ok()?;
+    let active = cfg.ActiveSpatialAudioFormat().ok()?.to_string_lossy();
+    if active.trim().is_empty() {
+        return None;
+    }
+    let same = |f: windows::core::Result<HSTRING>| {
+        f.map(|h| h.to_string_lossy().eq_ignore_ascii_case(active.trim()))
+            .unwrap_or(false)
+    };
+    let (name, render) = if same(SpatialAudioFormatSubtype::WindowsSonic()) {
+        ("Windows Sonic for Headphones", SpatialRender::Virtual)
+    } else if same(SpatialAudioFormatSubtype::DolbyAtmosForHeadphones()) {
+        ("Dolby Atmos for Headphones", SpatialRender::Virtual)
+    } else if same(SpatialAudioFormatSubtype::DolbyAtmosForSpeakers()) {
+        ("Dolby Atmos for built-in speakers", SpatialRender::Virtual)
+    } else if same(SpatialAudioFormatSubtype::DTSHeadphoneX()) {
+        ("DTS Headphone:X", SpatialRender::Virtual)
+    } else if same(SpatialAudioFormatSubtype::DTSXUltra()) {
+        ("DTS:X Ultra", SpatialRender::Virtual)
+    } else if same(SpatialAudioFormatSubtype::DolbyAtmosForHomeTheater()) {
+        ("Dolby Atmos for Home Theater", SpatialRender::Encoded)
+    } else if same(SpatialAudioFormatSubtype::DTSXForHomeTheater()) {
+        ("DTS:X for Home Theater", SpatialRender::Encoded)
+    } else {
+        ("Audio spatial", SpatialRender::Unknown)
+    };
+    Some(Spatial {
+        name: name.to_string(),
+        render,
+    })
 }
 
 fn friendly_name(dev: &IMMDevice) -> Option<String> {

@@ -6,10 +6,12 @@ Il montre le trajet du son en trois étapes :
 1. **Ce que joue l'app** : les canaux qu'elle remplit réellement (mesurés pour chaque appli), et pour
    VLC, MPC-HC et MPC-BE le codec, les canaux et la fréquence de la piste.
 2. **Ce que fait Windows** : format du mixeur, canaux, niveau réel de chaque canal.
-3. **Ce qui sort** : périphérique de sortie et, si tu la déclares, ton installation réelle d'enceintes.
+3. **Ce qui sort** : périphérique de sortie, ton installation réelle d'enceintes (déclarée, ou lue
+   dans Windows) et l'audio spatial s'il est actif (Windows Sonic, Dolby Atmos, DTS).
 
 Il signale ce qui se passe entre deux étapes : **canaux fusionnés** (film 7.1 sur une sortie 5.1),
-**son envoyé dans le vide** (canaux sans enceinte derrière), **upmix**, **bitstream** probable,
+**son envoyé dans le vide** (canaux sans enceinte derrière), **upmix**, **faux surround** (canaux
+qui ne font que recopier d'autres canaux), **bitstream** (confirmé par le mode exclusif),
 **rééchantillonnage**, **silence**. Il garde l'historique des 10 derniers changements de format
 et peut prévenir par une notification quand la sortie change ou que le format se dégrade.
 
@@ -41,7 +43,8 @@ sinon l'appli la plus forte) :
 - **vide** : le canal existe mais l'appli n'y envoie rien (stéréo sur une sortie 5.1, par exemple) ;
 - **pointillé orange et flèche** : canal de la source sans canal de sortie, mélangé dans celui que
   pointe la flèche (7.1 lu en 5.1 : les latérales vont dans les arrières) ;
-- **bleu** : canal rempli alors que la source ne l'a pas (upmix) ;
+- **bleu** : canal rempli alors que la source ne l'a pas (upmix), ou simple copie d'un autre canal
+  (faux surround) ;
 - **rouge ✕** : canal qui porte du son sans enceinte déclarée derrière.
 
 ### L'icône
@@ -53,10 +56,10 @@ La couleur ne sert qu'aux situations à signaler, toujours avec un symbole :
 | Tuile | Situation |
 | --- | --- |
 | neutre | rien à signaler |
-| bleue ↑ | upmix : plus de canaux actifs que la source n'en contient |
+| bleue ↑ | upmix : plus de canaux actifs que la source n'en contient, ou faux surround mesuré |
 | orange ↓ | canaux de la source fusionnés dans d'autres (downmix) |
 | rouge ✕ | des canaux portent du son sans enceinte déclarée |
-| violette | bitstream probable vers l'ampli |
+| violette | bitstream vers l'ampli (probable, ou constaté par le mode exclusif) |
 | pointillés | silence |
 | point jaune | une source configurée ne répond pas |
 
@@ -65,8 +68,11 @@ La couleur ne sert qu'aux situations à signaler, toujours avec un symbole :
 `%APPDATA%\AudioPulseTray\config.toml`, créé au premier lancement (menu **Paramètres…**).
 Il est relu automatiquement à chaque enregistrement.
 
-- `speakers = "5.1"` : ton installation réelle. Indispensable pour détecter le son envoyé dans le vide,
-  car Windows ne sait pas combien d'enceintes sont branchées derrière un ampli.
+- `speakers = "5.1"` : ton installation réelle, pour détecter le son envoyé dans le vide.
+  Avec `"auto"`, AudioPulse reprend les enceintes cochées dans Windows (Panneau de configuration ›
+  Son › ton périphérique › **Configurer**). Windows ne sait pas ce qui est branché derrière un ampli :
+  si tu n'as jamais passé cet assistant, il suppose autant d'enceintes que de canaux.
+- `[analysis] loopback = false` pour ne pas écouter la sortie (détection du faux surround).
 - `[update] check = false` pour ne pas vérifier les mises à jour (une requête par jour vers api.github.com).
 - `[ui] notifications = false` pour couper les notifications (elles respectent le mode Ne pas déranger).
 
@@ -105,7 +111,18 @@ renseigné, et elle ne dit pas quelle piste est active.
   fichier. VLC ne les signale pas : il faut un fichier local lisible.
 - Navigateurs : faute d'URL, un changement de titre de fenêtre (onglet, vidéo) remet à zéro les
   canaux mémorisés.
-- Le bitstream est **déduit** (format Dolby/DTS en lecture et aucun son dans le mixeur), pas mesuré.
+- Bitstream : quand un lecteur joue un format Dolby/DTS sans aucun son dans le mixeur, AudioPulse
+  vérifie si la sortie est prise en **mode exclusif** (Windows refuse alors tout autre flux). Oui :
+  bitstream constaté. Non : ce n'est pas du bitstream (lecteur muet, autre sortie). Un lecteur qui
+  décode en PCM en mode exclusif donne le même signe que le bitstream : on ne peut pas les distinguer
+  de l'extérieur.
+- Faux surround : AudioPulse écoute la sortie (capture « loopback », rien n'est enregistré) et mesure,
+  par demi-seconde, si les surround et le centre sont des copies de l'avant (corrélation ≥ 0,97 sur
+  3 s au moins). La mesure porte sur tout le mixage : elle n'est attribuée à une appli que si elle
+  joue seule. Un upmix qui retarde ou filtre les surround (Pro Logic II, FreeSurround) n'est pas vu
+  comme une copie. La capture ne tourne que quand du son sort sur plus de deux canaux.
+- Audio spatial : le format actif est lu par l'API Windows (Windows 10 1903 et plus). Avec un rendu
+  casque, les canaux affichés sont ceux du mixeur, pas le rendu binaural qui arrive aux oreilles.
 - Un upmix fait par l'ampli (Dolby Surround, Neural:X) est invisible depuis Windows.
 - Les barres « Niveau par canal » sont celles de la sortie, toutes applis confondues ; le plan, lui,
   montre l'appli suivie seule.

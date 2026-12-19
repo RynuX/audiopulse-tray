@@ -3,6 +3,7 @@
 pub mod app;
 mod detail;
 mod icon;
+mod loopback;
 mod process;
 mod util;
 mod wasapi;

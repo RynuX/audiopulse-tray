@@ -293,6 +293,35 @@ pub struct WindowsAudio {
     pub recent: Vec<bool>,
     pub apps: Vec<AppActivity>,
     pub error: Option<String>,
+    /// Une appli tient la sortie en mode exclusif (le mixeur est contourné).
+    /// `None` : pas vérifié (il y a du son dans le mixeur) ou vérification impossible.
+    pub exclusive: Option<bool>,
+    /// Enceintes cochées dans l'assistant « Configurer » de Windows
+    /// (`PKEY_AudioEndpoint_PhysicalSpeakers`), si Windows les publie.
+    pub physical_speakers: Option<u32>,
+    /// Audio spatial actif sur la sortie (Windows Sonic, Dolby Atmos…).
+    pub spatial: Option<Spatial>,
+    /// Analyse de la capture de la sortie (copies entre canaux).
+    pub surround: Option<crate::surround::SurroundReport>,
+}
+
+/// Format d'audio spatial choisi dans Windows pour la sortie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spatial {
+    /// « Windows Sonic for Headphones », « Dolby Atmos for Home Theater »…
+    pub name: String,
+    /// Comment Windows rend ce format.
+    pub render: SpatialRender,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialRender {
+    /// Virtualisé en stéréo (casque, haut-parleurs intégrés).
+    Virtual,
+    /// Encodé pour un ampli (Dolby Atmos / DTS:X for Home Theater).
+    Encoded,
+    /// Format que cette version ne connaît pas.
+    Unknown,
 }
 
 /// Une étape du trajet du son.
