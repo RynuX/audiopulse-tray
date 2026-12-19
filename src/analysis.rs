@@ -45,11 +45,11 @@ struct Source<'a> {
     mask: Option<u32>,
     sample_rate: Option<u32>,
     bitrate: Option<u32>,
+    bitrate_estimated: bool,
     language: Option<String>,
     bit_depth: Option<u32>,
     rate_mode: Option<RateMode>,
     decoded_mask: Option<u32>,
-    decoded_rate: Option<u32>,
 }
 
 pub fn khz(hz: u32) -> String {
@@ -137,11 +137,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             mask: a.channel_mask,
             sample_rate: a.sample_rate,
             bitrate: a.bitrate_kbps,
+            bitrate_estimated: a.bitrate_estimated,
             language: a.language.clone(),
             bit_depth: a.bit_depth,
             rate_mode: a.rate_mode,
             decoded_mask: a.decoded_mask,
-            decoded_rate: a.decoded_rate,
         })
     });
     let playing = source
@@ -310,9 +310,10 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             if let Some(sr) = s.sample_rate {
                 line.push(khz(sr));
             }
+            let approx = if s.bitrate_estimated { "≈ " } else { "" };
             match (s.bitrate, s.rate_mode) {
-                (Some(b), Some(m)) => line.push(format!("{b} kbps {}", m.label())),
-                (Some(b), None) => line.push(format!("{b} kbps")),
+                (Some(b), Some(m)) => line.push(format!("{approx}{b} kbps {}", m.label())),
+                (Some(b), None) => line.push(format!("{approx}{b} kbps")),
                 (None, Some(m)) => line.push(m.label().to_string()),
                 (None, None) => {}
             }
@@ -332,9 +333,17 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             if let Some(t) = &s.status.title {
                 sub.push(t.clone());
             }
+            // « 7.1 → 5.1 » quand la source ne tient pas dans le mixeur.
             let layout = s
                 .mask
-                .map(|m| format!(" {}", Layout::from_mask(m).label()))
+                .map(|m| {
+                    let l = Layout::from_mask(m).label();
+                    if !merged.is_empty() && !bitstream {
+                        format!(" {l} → {}", out_layout.label())
+                    } else {
+                        format!(" {l}")
+                    }
+                })
                 .unwrap_or_default();
             stages.push(Stage {
                 step: "1 · Ce que joue l'app",
@@ -404,77 +413,45 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 Tone::Bitstream,
             ));
         } else {
+            // En mode partagé, le mixeur n'accepte que son propre format :
+            // c'est l'appli (VLC : sortie WASAPI de VLC 3) qui adapte canaux
+            // et fréquence avant de lui confier le son.
+            let by = source
+                .as_ref()
+                .map(|s| s.status.player.clone())
+                .unwrap_or_else(|| "L'appli".into());
+            let mut parts: Vec<String> = Vec::new();
             if !merged.is_empty() {
                 let src_l = source_mask
                     .map(|m| Layout::from_mask(m).label())
                     .unwrap_or_default();
-                let by = if source.as_ref().is_some_and(|s| s.decoded_mask.is_some()) {
-                    source
-                        .as_ref()
-                        .map(|s| s.status.player.clone())
-                        .unwrap_or_default()
-                } else {
-                    "Windows".to_string()
-                };
-                let routes = merged
-                    .iter()
-                    .map(|b| {
-                        let to = channels::merge_targets(*b, out_mask);
-                        format!("{} → {}", channels::short_name(*b), names(&to))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                arrow2.push((
-                    format!(
-                        "Downmix {src_l} → {} par {by} : {routes}, ajoutés à environ −3 dB \
-                         pour ne pas saturer",
-                        out_layout.label(),
-                    ),
-                    Tone::Warn,
-                ));
-            }
-            if let Some((from, to)) = &upmix {
-                arrow2.push((format!("Upmix {from} → {to}"), Tone::Info));
+                parts.push(format!("downmix {src_l} → {}", out_layout.label()));
+                for b in &merged {
+                    let to = channels::merge_targets(*b, out_mask);
+                    parts.push(format!("{} → {}", channels::short_name(*b), names(&to)));
+                }
             }
             if let (Some(sm), Some(dm)) =
                 (source_mask, source.as_ref().and_then(|s| s.decoded_mask))
             {
-                // Le lecteur change lui-même le nombre de canaux.
-                if sm != dm {
-                    arrow2.push((
-                        format!(
-                            "{} mixe lui-même {} → {}",
-                            source
-                                .as_ref()
-                                .map(|s| s.status.player.as_str())
-                                .unwrap_or("Le lecteur"),
-                            Layout::from_mask(sm).label(),
-                            Layout::from_mask(dm).label()
-                        ),
-                        Tone::Warn,
+                if sm != dm && merged.is_empty() {
+                    parts.push(format!(
+                        "décode en {} au lieu de {}",
+                        Layout::from_mask(dm).label(),
+                        Layout::from_mask(sm).label()
                     ));
                 }
             }
             if let Some(sr) = source.as_ref().and_then(|s| s.sample_rate) {
                 if sr != mix.sample_rate {
-                    // Le lecteur a déjà changé la fréquence ? Sinon c'est le
-                    // mixeur de Windows, réglé sur sa propre fréquence.
-                    let by = match source.as_ref().and_then(|s| s.decoded_rate) {
-                        Some(d) if d == mix.sample_rate => source
-                            .as_ref()
-                            .map(|s| s.status.player.clone())
-                            .unwrap_or_default(),
-                        _ => "Windows (fréquence du mixeur)".to_string(),
-                    };
-                    arrow2.push((
-                        format!(
-                            "Rééchantillonné par {by} : {} → {}",
-                            khz(sr),
-                            khz(mix.sample_rate)
-                        ),
-                        Tone::Warn,
-                    ));
+                    parts.push(format!("{} → {}", khz(sr), khz(mix.sample_rate)));
                 }
+            }
+            if !parts.is_empty() {
+                arrow2.push((format!("{by} : {}", parts.join(" | ")), Tone::Warn));
+            }
+            if let Some((from, to)) = &upmix {
+                arrow2.push((format!("Upmix {from} → {to}"), Tone::Info));
             }
             if arrow2.is_empty() {
                 arrow2.push(("Décodé en PCM, canaux inchangés".into(), Tone::Ok));
@@ -566,9 +543,27 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         ));
     }
     if !merged.is_empty() {
+        // Dosage du mélange : celui de VLC 3 est connu (module « simple » :
+        // 7.x → 5.x fait la moyenne latérale + arrière, ×0,5 chacune).
+        let src_n = source_mask.map(u32::count_ones).unwrap_or(0);
+        let vlc_7_to_5 = source.as_ref().is_some_and(|s| s.status.player == "VLC")
+            && src_n >= 7
+            && out_mask.count_ones() == 6;
+        let dose = if vlc_7_to_5 {
+            let into: Vec<u32> = merged
+                .iter()
+                .flat_map(|b| channels::merge_targets(*b, out_mask))
+                .collect();
+            format!(
+                "VLC en fait la moyenne avec {} (×0,5 chacun, soit −6 dB)",
+                names(&into)
+            )
+        } else {
+            "le dosage (souvent −3 à −6 dB) dépend du logiciel qui mélange".to_string()
+        };
         warnings.push((
             format!(
-                "{} de la source sont mélangés dans d'autres canaux. Normal si tu as moins d'enceintes ; sinon règle Windows en {}.",
+                "{} de la source sont mélangés dans d'autres canaux : {dose}. Normal si tu as moins d'enceintes ; sinon règle Windows en {}.",
                 names(&merged),
                 source_mask.map(|m| Layout::from_mask(m).label()).unwrap_or_default()
             ),
@@ -706,7 +701,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                         d.push_str(&format!(" · {}", khz(sr)));
                     }
                     if let Some(b) = a.bitrate_kbps {
-                        d.push_str(&format!(" · {b} kbps"));
+                        let approx = if a.bitrate_estimated { "≈ " } else { "" };
+                        d.push_str(&format!(" · {approx}{b} kbps"));
                     }
                     TrackRow {
                         label,
@@ -969,12 +965,14 @@ mod tests {
         assert!(s.tooltip.contains("↓ BL, BR fusionnés"), "{}", s.tooltip);
         let arrow = s.stages[1].arrow.as_ref().unwrap();
         assert_eq!(arrow.1, Tone::Warn);
+        assert_eq!(arrow.0, "VLC : downmix 7.1 → 5.1 | BL → SL | BR → SR");
+        assert_eq!(s.stages[0].title, "DTS 7.1 → 5.1");
         assert!(
-            arrow
+            s.warnings.iter().any(|w| w
                 .0
-                .contains("par Windows : BL → SL, BR → SR, ajoutés à environ −3 dB"),
-            "{}",
-            arrow.0
+                .contains("VLC en fait la moyenne avec SL, SR (×0,5 chacun, soit −6 dB)")),
+            "{:?}",
+            s.warnings
         );
     }
 
@@ -1269,7 +1267,7 @@ mod tests {
         }
         let s = run(&cfg, &v, &win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]));
         let a = &s.stages[1].arrow.as_ref().unwrap().0;
-        assert!(a.contains("VLC mixe lui-même 7.1 → 2.0"), "{a}");
+        assert!(a.contains("VLC : downmix 7.1 → 5.1"), "{a}");
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub struct AudioStream {
     pub channel_mask: Option<u32>,
     pub sample_rate: Option<u32>,
     pub bitrate_kbps: Option<u32>,
+    /// Débit estimé sur quelques secondes de blocs (pas d'étiquette BPS).
+    pub bitrate_estimated: bool,
     pub language: Option<String>,
     /// Résolution (bits par échantillon) : seulement pour les formats sans
     /// perte ou PCM ; un format avec perte (AC3, AAC…) n'en a pas.

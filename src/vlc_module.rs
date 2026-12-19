@@ -179,6 +179,7 @@ pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
         // le débit de VLC, souvent absent pour un MKV.
         if f.bitrate_kbps.is_some() {
             a.bitrate_kbps = f.bitrate_kbps;
+            a.bitrate_estimated = f.bitrate_estimated;
         }
         a.rate_mode = f.rate_mode.or(a.rate_mode);
         // Canaux d'origine de la piste (un 7.1 reste un 7.1 même si VLC

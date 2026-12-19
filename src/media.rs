@@ -62,6 +62,7 @@ mod mkv {
     const SEEK_POS: u32 = 0x53AC;
     const TRACKS: u32 = 0x1654_AE6B;
     const CLUSTER: u32 = 0x1F43_B675;
+    const CLUSTER_TIMESTAMP: u32 = 0xE7;
     const TRACK_ENTRY: u32 = 0xAE;
     const TRACK_TYPE: u32 = 0x83;
     const CODEC_ID: u32 = 0x86;
@@ -308,6 +309,8 @@ mod mkv {
         let seg_end = seg.size.map(|s| seg_start + s);
         let mut tracks_pos: Option<u64> = None;
         let mut tags_pos: Option<u64> = None;
+        // Second index (en fin de fichier) quand le premier n'a pas tout.
+        let mut second_seek: Option<u64> = None;
         let mut tracks: Option<Vec<RawTrack>> = None;
         let mut tags_buf: Option<Vec<u8>> = None;
         let mut cluster_pos: Option<u64> = None;
@@ -340,6 +343,8 @@ mod mkv {
                             tracks_pos = at.map(|p| seg_start + p);
                         } else if target == TAGS as u64 {
                             tags_pos = at.map(|p| seg_start + p);
+                        } else if target == SEEK_HEAD as u64 {
+                            second_seek = at.map(|p| seg_start + p);
                         }
                     }
                 }
@@ -362,6 +367,27 @@ mod mkv {
                 parse_tracks(&read_at(f, p, TRACKS)?)
             }
         };
+        if let (None, Some(p)) = (tags_pos, second_seek) {
+            if let Ok(buf) = read_at(f, p, SEEK_HEAD) {
+                for (sid, sd) in children(&buf) {
+                    if sid != SEEK {
+                        continue;
+                    }
+                    let mut target = 0u64;
+                    let mut at = None;
+                    for (k, v) in children(sd) {
+                        match k {
+                            SEEK_ID => target = uint(v),
+                            SEEK_POS => at = Some(uint(v)),
+                            _ => {}
+                        }
+                    }
+                    if target == TAGS as u64 {
+                        tags_pos = at.map(|p| seg_start + p);
+                    }
+                }
+            }
+        }
         if tags_buf.is_none() {
             if let Some(p) = tags_pos {
                 tags_buf = read_at(f, p, TAGS).ok();
@@ -475,15 +501,59 @@ mod mkv {
         }
     }
 
+    /// Octets et horodatages des blocs vus d'une piste, pour estimer un débit
+    /// moyen quand le fichier n'a pas d'étiquette BPS.
+    #[derive(Default, Clone)]
+    struct Span {
+        bytes: u64,
+        first: Option<i64>,
+        last: i64,
+        count: u64,
+    }
+
+    impl Span {
+        fn ms(&self) -> i64 {
+            match self.first {
+                Some(f) if self.count > 1 => {
+                    let d = self.last - f;
+                    d + d / (self.count as i64 - 1)
+                }
+                _ => 0,
+            }
+        }
+    }
+
+    /// Durée lue avant d'estimer un débit (horodatages en ms, l'échelle
+    /// par défaut de Matroska).
+    const ESTIMATE_MS: i64 = 10_000;
+
+    fn track_and_ts(block: &[u8]) -> Option<(u64, i16, usize)> {
+        let mut c = std::io::Cursor::new(block);
+        let (num, _, _) = vint(&mut c, false)?;
+        let at = c.position() as usize;
+        let ts = i16::from_be_bytes([*block.get(at)?, *block.get(at + 1)?]);
+        Some((num, ts, block.len().saturating_sub(at + 3)))
+    }
+
     /// Parcourt les clusters depuis le fichier, en sautant les gros blocs
-    /// (images vidéo) sans les lire, jusqu'à une trame par piste audio.
+    /// (images vidéo) sans les lire : une trame par piste audio, puis une
+    /// dizaine de secondes pour estimer le débit des pistes qui n'en ont pas.
     fn scan_frames(f: &mut (impl Read + Seek), start: u64, tracks: &mut [RawTrack]) {
         const MAX_BLOCK: u64 = 512 * 1024;
         const MAX_SPAN: u64 = 512 * 1024 * 1024;
         let mut seen: Vec<u64> = Vec::new();
+        let mut spans: Vec<Span> = vec![Span::default(); tracks.len()];
+        let mut cluster_ts: i64 = 0;
         let mut pos = start;
-        for _ in 0..20_000 {
-            if seen.len() >= tracks.len() || pos > start + MAX_SPAN {
+        let done = |seen: &Vec<u64>, spans: &Vec<Span>, tracks: &[RawTrack]| {
+            seen.len() >= tracks.len()
+                && tracks
+                    .iter()
+                    .zip(spans)
+                    .all(|(t, s)| t.stream.bitrate_kbps.is_some() || s.ms() >= ESTIMATE_MS)
+        };
+        for _ in 0..60_000 {
+            if done(&seen, &spans, tracks) || pos > start + MAX_SPAN {
                 break;
             }
             if f.seek(SeekFrom::Start(pos)).is_err() {
@@ -493,18 +563,40 @@ mod mkv {
             match (e.id, e.size) {
                 // Cluster (taille connue ou non) : on descend dedans.
                 (CLUSTER, _) => pos = e.data_start,
+                (CLUSTER_TIMESTAMP, Some(size)) if size <= 8 => {
+                    let mut d = vec![0u8; size as usize];
+                    if f.read_exact(&mut d).is_err() {
+                        break;
+                    }
+                    cluster_ts = uint(&d) as i64;
+                    pos = e.data_start + size;
+                }
                 (SIMPLE_BLOCK | BLOCK_GROUP, Some(size)) => {
                     if size <= MAX_BLOCK {
                         let mut d = vec![0u8; size as usize];
                         if f.read_exact(&mut d).is_err() {
                             break;
                         }
+                        let mut blocks: Vec<&[u8]> = Vec::new();
                         if e.id == SIMPLE_BLOCK {
-                            frame_into(tracks, &mut seen, &d);
+                            blocks.push(&d);
                         } else {
                             for (bid, bd) in children(&d) {
                                 if bid == BLOCK {
-                                    frame_into(tracks, &mut seen, bd);
+                                    blocks.push(bd);
+                                }
+                            }
+                        }
+                        for bl in blocks {
+                            frame_into(tracks, &mut seen, bl);
+                            if let Some((num, ts, len)) = track_and_ts(bl) {
+                                if let Some(i) = tracks.iter().position(|t| t.number == num) {
+                                    let s = &mut spans[i];
+                                    let t = cluster_ts + ts as i64;
+                                    s.first.get_or_insert(t);
+                                    s.last = t;
+                                    s.bytes += len as u64;
+                                    s.count += 1;
                                 }
                             }
                         }
@@ -513,6 +605,14 @@ mod mkv {
                 }
                 (_, Some(size)) => pos = e.data_start + size,
                 (_, None) => break,
+            }
+        }
+        for (t, s) in tracks.iter_mut().zip(&spans) {
+            let ms = s.ms();
+            if t.stream.bitrate_kbps.is_none() && ms >= 2_000 {
+                // bits par milliseconde = kb/s.
+                t.stream.bitrate_kbps = Some((s.bytes * 8 / ms as u64) as u32);
+                t.stream.bitrate_estimated = true;
             }
         }
     }
