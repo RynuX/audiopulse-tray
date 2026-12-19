@@ -287,6 +287,8 @@ pub struct WindowsAudio {
     pub device_name: String,
     pub device_id: String,
     pub mix: Option<SampleFormat>,
+    /// Format envoyé au pilote après le mixeur.
+    pub device_format: Option<SampleFormat>,
     /// Pic récent par canal du mixeur, dans l'ordre du masque.
     pub peaks: Vec<f32>,
     /// Canaux de sortie actifs dans les ~20 dernières secondes.

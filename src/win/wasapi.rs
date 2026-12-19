@@ -48,6 +48,9 @@ pub struct Wasapi {
     pub device_id: String,
     pub device_name: String,
     pub mix: Option<SampleFormat>,
+    /// Format envoyé au pilote après le mixeur (réglage « Format par défaut »
+    /// des Paramètres son, ex. 24 bits / 48 kHz).
+    pub device_format: Option<SampleFormat>,
     meter: Option<IAudioMeterInformation>,
     /// Pic max par canal depuis le dernier `take_peaks`.
     peak_acc: Vec<f32>,
@@ -69,6 +72,7 @@ impl Wasapi {
             device_id: String::new(),
             device_name: String::new(),
             mix: None,
+            device_format: None,
             meter: None,
             peak_acc: Vec::new(),
             sessions: Vec::new(),
@@ -120,6 +124,7 @@ impl Wasapi {
                     self.loopback = None;
                 }
             }
+            self.device_format = read_device_format(&dev);
             return;
         }
 
@@ -130,6 +135,7 @@ impl Wasapi {
         self.device_id = id;
         self.device_name = friendly_name(&dev).unwrap_or_else(|| "Sortie audio".into());
         self.mix = read_mix_format(&dev);
+        self.device_format = read_device_format(&dev);
         if self.mix.is_none() {
             self.error = Some("Format du mixeur illisible".into());
         }
@@ -402,6 +408,31 @@ fn friendly_name(dev: &IMMDevice) -> Option<String> {
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
+    }
+}
+
+/// Format du périphérique (PKEY_AudioEngine_DeviceFormat : un
+/// WAVEFORMATEX dans un blob), celui que Windows envoie au pilote.
+fn read_device_format(dev: &IMMDevice) -> Option<SampleFormat> {
+    use windows::Win32::Media::Audio::PKEY_AudioEngine_DeviceFormat;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Variant::VT_BLOB;
+    unsafe {
+        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+        let mut pv = store.GetValue(&PKEY_AudioEngine_DeviceFormat).ok()?;
+        let inner = &pv.Anonymous.Anonymous;
+        let out = if inner.vt == VT_BLOB
+            && inner.Anonymous.blob.cbSize as usize >= std::mem::size_of::<WAVEFORMATEX>()
+            && !inner.Anonymous.blob.pBlobData.is_null()
+        {
+            Some(parse_format(
+                inner.Anonymous.blob.pBlobData as *const WAVEFORMATEX,
+            ))
+        } else {
+            None
+        };
+        let _ = PropVariantClear(&mut pv);
+        out
     }
 }
 
