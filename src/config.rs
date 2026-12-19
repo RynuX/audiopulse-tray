@@ -13,7 +13,22 @@ pub struct Config {
     pub vlc: VlcConfig,
     pub mpc: MpcConfig,
     pub ui: UiConfig,
+    pub analysis: AnalysisConfig,
     pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisConfig {
+    /// Écouter la sortie multicanale pour repérer les canaux recopiés
+    /// (faux surround). Rien n'est enregistré.
+    pub loopback: bool,
+}
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        AnalysisConfig { loopback: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +104,7 @@ impl Default for Config {
             vlc: VlcConfig::default(),
             mpc: MpcConfig::default(),
             ui: UiConfig::default(),
+            analysis: AnalysisConfig::default(),
             update: UpdateConfig::default(),
         }
     }
@@ -151,7 +167,8 @@ poll_interval_ms = {poll}
 
 # Ton installation réelle d'enceintes, pour repérer le son envoyé « dans le vide »
 # (canaux qui portent du son sans enceinte derrière).
-# "auto" = ne pas vérifier. Exemples : "2.0", "5.1", "7.1", "5.1.2", "7.1.4".
+# "auto" = reprendre les enceintes cochées dans Windows (Panneau de configuration
+# › Son › Configurer). Exemples : "2.0", "5.1", "7.1", "5.1.2", "7.1.4".
 speakers = "{speakers}"
 
 [vlc]
@@ -184,6 +201,13 @@ silence_after_s = {silence}
 # ou envoyés sans enceinte, ou que le format de sortie baisse.
 notifications = {notif}
 
+[analysis]
+# Écoute la sortie Windows (capture « loopback », rien n'est enregistré) pour
+# repérer un faux surround : des canaux qui ne sont que des copies d'autres
+# canaux (stéréo recopiée dans les surround, 5.1 étalé sur 7.1).
+# Ne tourne que quand du son sort sur plus de deux canaux.
+loopback = {loopback}
+
 [update]
 # Regarde une fois par jour sur GitHub si une nouvelle version existe
 # (une requête vers api.github.com, rien d'autre n'est envoyé).
@@ -205,6 +229,7 @@ check = {update_check}
             show_dev = self.ui.show_device_name,
             silence = self.ui.silence_after_s,
             update_check = self.update.check,
+            loopback = self.analysis.loopback,
         )
     }
 }
@@ -261,6 +286,7 @@ mod tests {
         c.ui.source_priority = SourcePriority::Mpc;
         c.mpc.read_files = false;
         c.ui.notifications = false;
+        c.analysis.loopback = false;
         let back = Config::parse(&c.to_toml()).unwrap();
         assert_eq!(back, c);
     }

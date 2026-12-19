@@ -942,6 +942,12 @@ fn collector(
                             None => last_titles.push((key, title)),
                         }
                     }
+                    // Capture de la sortie seulement quand du son sort sur
+                    // plus de deux canaux (rien à comparer sinon).
+                    let multi = w.mix.as_ref().is_some_and(|m| m.channels > 2);
+                    let silent_long =
+                        last_sound.elapsed() > Duration::from_secs(cfg.ui.silence_after_s);
+                    w.set_loopback(cfg.analysis.loopback && multi && !silent_long);
                     WindowsAudio {
                         device_name: w.device_name.clone(),
                         device_id: w.device_id.clone(),
@@ -951,6 +957,10 @@ fn collector(
                         recent,
                         apps,
                         error: w.error.clone(),
+                        exclusive: None,
+                        physical_speakers: w.physical_speakers(),
+                        spatial: w.spatial(),
+                        surround: w.surround_report(),
                     }
                 }
                 None => WindowsAudio {
@@ -971,11 +981,26 @@ fn collector(
                         Some((_, t)) if *t != title => {
                             *t = title;
                             memory.forget_prefix(&key);
+                            if let Some(w) = wasapi.as_mut() {
+                                w.reset_surround();
+                            }
                         }
                         Some(_) => {}
                         None => last_titles.push((key, title)),
                     }
                 }
+            }
+            // Lecteur en lecture mais mixeur muet : a-t-il pris la sortie en
+            // mode exclusif (bitstream, sortie « bit-perfect ») ? On ne le
+            // vérifie que dans ce cas, pas en permanence.
+            let mut win = win;
+            let player_playing = players.iter().any(|p| {
+                matches!(p, PlayerProbe::Ok(st) if st.state == crate::model::PlayState::Playing)
+            });
+            if win.peaks.iter().any(|p| *p > analysis::ACTIVE_THRESHOLD) {
+                win.exclusive = Some(false);
+            } else if player_playing {
+                win.exclusive = wasapi.as_ref().and_then(|w| w.exclusive_in_use());
             }
             let mut snap = analysis::analyze(&Inputs {
                 cfg: &cfg,

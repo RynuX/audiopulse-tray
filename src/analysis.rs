@@ -71,7 +71,18 @@ fn names(bits: &[u32]) -> String {
 pub fn analyze(inp: &Inputs) -> Snapshot {
     let cfg = inp.cfg;
     let win = inp.win;
-    let declared = Layout::parse(&cfg.speakers);
+    // Installation réelle : celle de la config, sinon les enceintes cochées
+    // dans Windows. Pas avec l'audio spatial : il rend exprès plus de canaux
+    // qu'il n'y a d'enceintes (casque).
+    let cfg_declared = Layout::parse(&cfg.speakers);
+    let declared = cfg_declared.or_else(|| {
+        win.spatial
+            .is_none()
+            .then_some(win.physical_speakers)
+            .flatten()
+            .map(Layout::from_mask)
+    });
+    let declared_by_windows = cfg_declared.is_none() && declared.is_some();
 
     let Some(mix) = win.mix.as_ref() else {
         let msg = win
@@ -194,10 +205,41 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         (None, None) => active_mask,
     };
 
-    let bitstream = playing
-        && source.as_ref().is_some_and(|s| s.codec.is_bitstreamable())
-        && player_app_peak <= ACTIVE_THRESHOLD
-        && active_mask == 0;
+    // Lecteur qui joue, mixeur muet : il le contourne (mode exclusif).
+    let bypass = playing && player_app_peak <= ACTIVE_THRESHOLD && active_mask == 0;
+    let bitstreamable = source.as_ref().is_some_and(|s| s.codec.is_bitstreamable());
+    // Windows dit si la sortie est prise en mode exclusif : s'il dit non, le
+    // silence vient d'ailleurs (lecteur muet, autre sortie) et ce n'est pas
+    // du bitstream.
+    let bitstream = bypass && bitstreamable && win.exclusive != Some(false);
+    let exclusive_seen = win.exclusive == Some(true);
+    let bitstream_confirmed = bitstream && exclusive_seen;
+    let muted_player = bypass && win.exclusive == Some(false);
+
+    // Capture de la sortie : canaux recopiés. Elle mesure tout le mixage, on
+    // ne l'attribue donc à l'appli suivie que si elle est seule à jouer.
+    let sole_app = win
+        .apps
+        .iter()
+        .filter(|a| a.peak > ACTIVE_THRESHOLD)
+        .count()
+        == 1;
+    let copies: Vec<crate::surround::Copy> = match &win.surround {
+        Some(r) if sole_app && !bitstream => r
+            .copies
+            .iter()
+            .filter(|c| app_mask & c.bit != 0)
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let copied_mask = copies.iter().fold(0u32, |m, c| m | c.bit);
+    let independent_surround = win
+        .surround
+        .as_ref()
+        .filter(|_| sole_app)
+        .map(|r| r.independent & app_mask)
+        .unwrap_or(0);
 
     let source_mask = if bitstream {
         None
@@ -234,8 +276,24 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 )
             })
         }
+        // Source inconnue (jeu, navigateur) : la capture montre des canaux
+        // recopiés, le contenu réel a moins de canaux que la sortie.
+        (None, _) if copied_mask != 0 && app_mask & !copied_mask != 0 => Some((
+            Layout::from_mask(app_mask & !copied_mask).label(),
+            Layout::from_mask(app_mask).label(),
+        )),
         _ => None,
     };
+    // Comment l'upmix remplit les canaux ajoutés, quand la capture le montre.
+    let upmix_how: Option<String> = upmix.as_ref().and_then(|_| {
+        if copied_mask != 0 {
+            Some(format!("par copie : {}", copies_text(&copies)))
+        } else if independent_surround != 0 {
+            Some("contenu propre dans les surround (matriçage ou spatialisation)".into())
+        } else {
+            None
+        }
+    });
 
     let silence = active_mask == 0
         && !bitstream
@@ -409,7 +467,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     if source.is_some() {
         if bitstream {
             arrow2.push((
-                "Bitstream probable : le lecteur contourne le mixeur".into(),
+                if bitstream_confirmed {
+                    "Bitstream : le lecteur a pris la sortie en mode exclusif".into()
+                } else {
+                    "Bitstream probable : le lecteur contourne le mixeur".into()
+                },
                 Tone::Bitstream,
             ));
         } else {
@@ -451,7 +513,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 arrow2.push((format!("{by} : {}", parts.join(" | ")), Tone::Warn));
             }
             if let Some((from, to)) = &upmix {
-                arrow2.push((format!("Upmix {from} → {to}"), Tone::Info));
+                let how = upmix_how
+                    .as_ref()
+                    .map(|h| format!(" ({h})"))
+                    .unwrap_or_default();
+                arrow2.push((format!("Upmix {from} → {to}{how}"), Tone::Info));
             }
             if arrow2.is_empty() {
                 // 16 ou 24 bits entiers tiennent exactement dans un flottant
@@ -490,8 +556,16 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             step: "2 · Mixeur Windows",
             via: "WASAPI".into(),
             codec_badge: None,
-            title: "Contourné (mode exclusif probable)".into(),
-            line: "Aucun niveau mesuré pendant la lecture".into(),
+            title: if bitstream_confirmed {
+                "Contourné : sortie en mode exclusif".into()
+            } else {
+                "Contourné (mode exclusif probable)".into()
+            },
+            line: if bitstream_confirmed {
+                "Windows refuse tout flux partagé pendant la lecture".into()
+            } else {
+                "Aucun niveau mesuré pendant la lecture".into()
+            },
             sub: format!(
                 "Format du mixeur ignoré : {} · {}",
                 out_layout.label(),
@@ -511,7 +585,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 out_layout.label(),
                 khz(mix.sample_rate)
             ),
-            sub: "Mode partagé".into(),
+            sub: if exclusive_seen {
+                "Sortie prise en mode exclusif par une appli".into()
+            } else {
+                "Mode partagé".into()
+            },
             arrow: arrow2,
         });
     }
@@ -563,20 +641,32 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         via: "Périphérique".into(),
         codec_badge: None,
         title: win.device_name.clone(),
-        line: match declared {
-            Some(d) if void.is_empty() => {
-                format!("Installation déclarée : {} · conforme", d.label())
+        line: {
+            let what = if declared_by_windows {
+                "Enceintes cochées dans Windows"
+            } else {
+                "Installation déclarée"
+            };
+            match declared {
+                Some(d) if void.is_empty() => format!("{what} : {} · conforme", d.label()),
+                Some(d) => format!("{what} : {}", d.label()),
+                None if win.spatial.is_some() => "Installation : rendu par l'audio spatial".into(),
+                None => "Installation non déclarée (speakers = \"auto\")".into(),
             }
-            Some(d) => format!("Installation déclarée : {}", d.label()),
-            None => "Installation non déclarée (speakers = \"auto\")".into(),
         },
-        sub: match dev {
-            Some(d) if !bitstream => format!(
-                "Format envoyé au pilote : {} · {}",
-                d.describe(),
-                khz(d.sample_rate)
-            ),
-            _ => String::new(),
+        sub: {
+            let mut sub: Vec<String> = Vec::new();
+            if let Some(d) = dev.filter(|_| !bitstream) {
+                sub.push(format!(
+                    "Format envoyé au pilote : {} · {}",
+                    d.describe(),
+                    khz(d.sample_rate)
+                ));
+            }
+            if let Some(sp) = &win.spatial {
+                sub.push(format!("Audio spatial : {}", sp.name));
+            }
+            sub.join(" · ")
         },
         arrow: arrow3,
     });
@@ -586,8 +676,13 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     if !void.is_empty() {
         warnings.push((
             format!(
-                "{} portent du son mais ton installation ({}) n'a pas d'enceinte pour eux. Selon l'ampli, ils sont redistribués ou perdus. Règle Windows sur ta vraie installation.",
+                "{} portent du son mais {} ({}) n'a pas d'enceinte pour eux. Selon l'ampli, ils sont redistribués ou perdus. Règle Windows sur ta vraie installation.",
                 names(&void),
+                if declared_by_windows {
+                    "la liste d'enceintes cochées dans Windows"
+                } else {
+                    "ton installation"
+                },
                 declared.map(|d| d.label()).unwrap_or_default()
             ),
             Tone::Bad,
@@ -621,11 +716,66 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             Tone::Warn,
         ));
     }
-    if bitstream {
+    if bitstream_confirmed {
+        warnings.push((
+            "Constaté : pendant la lecture d'un format Dolby/DTS, une appli tient la sortie en mode exclusif. Le lecteur envoie presque sûrement le flux tel quel à l'ampli (un décodage en PCM exclusif donnerait le même signe). Pas de niveau par canal en bitstream.".into(),
+            Tone::Bitstream,
+        ));
+    } else if bitstream {
         warnings.push((
             "Déduit : format Dolby/DTS en lecture et aucun son dans le mixeur. Pas de niveau par canal en bitstream.".into(),
             Tone::Bitstream,
         ));
+    } else if exclusive_seen && playing {
+        warnings.push((
+            "La sortie est prise en mode exclusif : le lecteur contourne le mixeur Windows (sortie « bit-perfect »). AudioPulse ne voit pas ses niveaux.".into(),
+            Tone::Info,
+        ));
+    } else if muted_player && source.is_some() {
+        warnings.push((
+            "Lecture en cours mais aucun son dans le mixeur, et la sortie n'est pas en mode exclusif : lecteur muet, volume à zéro ou son envoyé vers un autre périphérique.".into(),
+            Tone::Info,
+        ));
+    }
+    // Faux surround mesuré sur la sortie.
+    if !copies.is_empty() {
+        let in_source = source_mask.map(|sm| copied_mask & sm).unwrap_or(0);
+        let mean = copies.iter().map(|c| c.corr).sum::<f32>() / copies.len() as f32;
+        let corr = format!("{:.2}", mean).replace('.', ",");
+        if in_source != 0 {
+            warnings.push((
+                format!(
+                    "Faux surround dans la piste : {} (corrélation {corr}). Ces canaux existent dans le fichier mais ne font que recopier les autres.",
+                    copies_text(&copies)
+                ),
+                Tone::Info,
+            ));
+        } else {
+            let content = Layout::from_mask(app_mask & !copied_mask).label();
+            warnings.push((
+                format!(
+                    "Faux surround : {} (corrélation {corr}). Le son a été produit en {content} puis recopié sur {} canaux, ce n'est pas un vrai mixage {}.",
+                    copies_text(&copies),
+                    app_mask.count_ones(),
+                    Layout::from_mask(app_mask).label()
+                ),
+                Tone::Info,
+            ));
+        }
+    }
+    if let Some(sp) = &win.spatial {
+        let text = match sp.render {
+            SpatialRender::Virtual => format!(
+                "{} est actif : Windows transforme le mixage en un rendu stéréo 3D (casque ou haut-parleurs intégrés). Les canaux affichés sont ceux du mixeur, pas ce qui arrive à tes oreilles.",
+                sp.name
+            ),
+            SpatialRender::Encoded => format!(
+                "{} est actif : Windows encode le mixage dans ce format pour l'ampli. Ce qui part vers le périphérique n'est plus du PCM multicanal.",
+                sp.name
+            ),
+            SpatialRender::Unknown => "Un format d'audio spatial est actif sur cette sortie : Windows retraite le mixage avant le périphérique.".to_string(),
+        };
+        warnings.push((text, Tone::Info));
     }
     if let Some((_, message, hint)) = &player_error {
         let msg = if hint.is_empty() {
@@ -688,7 +838,14 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     } else if !merged.is_empty() {
         lines.push(format!("↓ {} fusionnés", names(&merged)));
     } else if let Some((from, to)) = &upmix {
-        lines.push(format!("↑ Upmix {from} → {to}"));
+        if source.is_none() && copied_mask != 0 {
+            lines.push(format!("↑ Faux surround {from} → {to}"));
+        } else {
+            lines.push(format!("↑ Upmix {from} → {to}"));
+        }
+    }
+    if let Some(sp) = &win.spatial {
+        lines.push(format!("Spatial : {}", sp.name));
     }
     if cfg.ui.show_device_name {
         lines.push(format!("Sortie : {}", win.device_name));
@@ -704,6 +861,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         Situation::Void => format!("{} canaux sans enceinte", void.len()),
         Situation::Merged => format!("{} canaux fusionnés", merged.len()),
         Situation::Bitstream => "Bitstream".into(),
+        Situation::Upmix if source.is_none() && copied_mask != 0 => "Faux surround".into(),
         Situation::Upmix => "Upmix".into(),
         Situation::Silence => "Silence".into(),
         Situation::Normal if playing => "Lecture".into(),
@@ -798,7 +956,9 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                         TileKind::Off
                     } else if *route == Route::Void {
                         TileKind::Void
-                    } else if source_mask.is_some() && r.source.is_none() {
+                    } else if (source_mask.is_some() && r.source.is_none())
+                        || (source_mask.is_none() && copied_mask & w != 0)
+                    {
                         TileKind::Upmix
                     } else {
                         TileKind::Active
@@ -878,6 +1038,14 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     }
 }
 
+/// « SL ← FL, SR ← FR ».
+fn copies_text(c: &[crate::surround::Copy]) -> String {
+    c.iter()
+        .map(|c| format!("{} ← {}", channels::short_name(c.bit), c.from))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn tone_rank(t: Tone) -> u8 {
     match t {
         Tone::Ok => 0,
@@ -952,6 +1120,7 @@ mod tests {
                 })
                 .collect(),
             error: None,
+            ..Default::default()
         }
     }
 
@@ -1086,6 +1255,151 @@ mod tests {
         assert_eq!(s.situation, Situation::Bitstream);
         assert_eq!(s.badge, "7.1");
         assert!(s.map.is_empty());
+    }
+
+    #[test]
+    fn exclusive_confirms_bitstream() {
+        let cfg = Config::default();
+        let mut w = win(MASK_5_1, &[0.0; 6], &[]);
+        w.exclusive = Some(true);
+        let s = run(&cfg, &vlc(Codec::TrueHd, MASK_7_1, 48000), &w);
+        assert_eq!(s.situation, Situation::Bitstream);
+        assert_eq!(s.stages[1].title, "Contourné : sortie en mode exclusif");
+        assert!(s.warnings.iter().any(|w| w.0.starts_with("Constaté")));
+    }
+
+    #[test]
+    fn no_exclusive_means_no_bitstream() {
+        let cfg = Config::default();
+        let mut w = win(MASK_5_1, &[0.0; 6], &[]);
+        w.exclusive = Some(false);
+        let s = run(&cfg, &vlc(Codec::TrueHd, MASK_7_1, 48000), &w);
+        assert_ne!(s.situation, Situation::Bitstream);
+        assert!(s.warnings.iter().any(|w| w.0.contains("lecteur muet")));
+    }
+
+    #[test]
+    fn exclusive_pcm_is_reported() {
+        let cfg = Config::default();
+        let mut w = win(MASK_STEREO, &[0.0; 2], &[]);
+        w.exclusive = Some(true);
+        let s = run(&cfg, &vlc(Codec::Flac, MASK_STEREO, 96000), &w);
+        assert_ne!(s.situation, Situation::Bitstream);
+        assert!(s.warnings.iter().any(|w| w.0.contains("bit-perfect")));
+    }
+
+    #[test]
+    fn windows_speakers_replace_auto() {
+        let cfg = Config::default();
+        let mut w = win(MASK_7_1, &[0.5; 8], &[("game.exe", 0.5)]);
+        w.physical_speakers = Some(MASK_5_1);
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.situation, Situation::Void);
+        assert!(s.stages[2]
+            .line
+            .starts_with("Enceintes cochées dans Windows : 5.1"));
+        // La config garde la main.
+        let mut cfg = Config::default();
+        cfg.speakers = "7.1".into();
+        let s = run(&cfg, &[], &w);
+        assert_ne!(s.situation, Situation::Void);
+        // Audio spatial : pas de « vide » d'après les enceintes Windows.
+        let mut w2 = w.clone();
+        w2.spatial = Some(Spatial {
+            name: "Windows Sonic for Headphones".into(),
+            render: SpatialRender::Virtual,
+        });
+        w2.physical_speakers = Some(MASK_STEREO);
+        let s = run(&Config::default(), &[], &w2);
+        assert_ne!(s.situation, Situation::Void);
+        assert!(s.warnings.iter().any(|w| w.0.starts_with("Windows Sonic")));
+        assert_eq!(
+            s.stages[2].sub,
+            "Audio spatial : Windows Sonic for Headphones"
+        );
+        assert!(
+            s.tooltip.contains("Spatial : Windows Sonic"),
+            "{}",
+            s.tooltip
+        );
+    }
+
+    fn report(copies: &[(u32, &'static str)]) -> crate::surround::SurroundReport {
+        crate::surround::SurroundReport {
+            copies: copies
+                .iter()
+                .map(|(b, f)| crate::surround::Copy {
+                    bit: *b,
+                    from: f,
+                    corr: 0.99,
+                })
+                .collect(),
+            independent: 0,
+            windows: 10,
+        }
+    }
+
+    #[test]
+    fn copied_surrounds_are_fake_surround() {
+        use crate::channels::{FC, SL, SR};
+        let cfg = Config::default();
+        let mut w = win(MASK_5_1, &[0.5; 6], &[("game.exe", 0.5)]);
+        w.surround = Some(report(&[(SL, "FL"), (SR, "FR"), (FC, "FL+FR")]));
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.situation, Situation::Upmix);
+        assert_eq!(s.status_line, "Faux surround");
+        assert!(
+            s.tooltip.contains("↑ Faux surround 2.1 → 5.1"),
+            "{}",
+            s.tooltip
+        );
+        assert!(s
+            .warnings
+            .iter()
+            .any(|w| w.0.starts_with("Faux surround : SL ← FL")));
+        let up: Vec<u32> = s
+            .room
+            .iter()
+            .filter(|t| t.kind == TileKind::Upmix)
+            .map(|t| t.bit)
+            .collect();
+        assert_eq!(up.len(), 3);
+        // Deux applis en même temps : la capture ne dit pas laquelle copie.
+        let mut w2 = win(
+            MASK_5_1,
+            &[0.5; 6],
+            &[("game.exe", 0.5), ("discord.exe", 0.2)],
+        );
+        w2.surround = w.surround.clone();
+        let s = run(&cfg, &[], &w2);
+        assert_eq!(s.situation, Situation::Normal);
+    }
+
+    #[test]
+    fn upmix_says_how() {
+        use crate::channels::{SL, SR};
+        let cfg = Config::default();
+        let mut w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]);
+        w.surround = Some(report(&[(SL, "FL"), (SR, "FR")]));
+        let s = run(&cfg, &vlc(Codec::Aac, MASK_STEREO, 48000), &w);
+        let arrow = &s.stages[1].arrow.as_ref().unwrap().0;
+        assert!(
+            arrow.contains("Upmix 2.0 → 5.1 (par copie : SL ← FL, SR ← FR)"),
+            "{arrow}"
+        );
+    }
+
+    #[test]
+    fn fake_channels_inside_track() {
+        use crate::channels::{BL, BR};
+        let cfg = Config::default();
+        let mut w = win(MASK_7_1, &[0.5; 8], &[("vlc.exe", 0.5)]);
+        w.surround = Some(report(&[(BL, "SL"), (BR, "SR")]));
+        let s = run(&cfg, &vlc(Codec::DtsHdMa, MASK_7_1, 48000), &w);
+        assert!(s
+            .warnings
+            .iter()
+            .any(|w| w.0.starts_with("Faux surround dans la piste : BL ← SL")));
     }
 
     #[test]
