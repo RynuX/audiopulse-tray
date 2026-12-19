@@ -27,6 +27,38 @@ pub struct AudioStream {
     /// (le lecteur a fait lui-même un downmix ou un upmix).
     pub decoded_mask: Option<u32>,
     pub decoded_rate: Option<u32>,
+    /// Son « objet » porté par le flux (Atmos, DTS:X), lu dans le fichier.
+    pub immersive: Option<Immersive>,
+}
+
+/// Couche immersive (objets et canaux en hauteur) d'un flux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Immersive {
+    /// Dolby Atmos, sur base Dolby Digital Plus (JOC) ou TrueHD.
+    Atmos,
+    DtsX,
+    /// DTS:X version IMAX Enhanced.
+    DtsXImax,
+}
+
+/// Nom complet du format, couche immersive comprise.
+pub fn format_name(codec: &Codec, imm: Option<Immersive>) -> String {
+    match imm {
+        Some(Immersive::Atmos) => format!("{} + Atmos", codec.display()),
+        Some(Immersive::DtsX) => "DTS:X (DTS-HD MA)".into(),
+        Some(Immersive::DtsXImax) => "DTS:X IMAX Enhanced (DTS-HD MA)".into(),
+        None => codec.display(),
+    }
+}
+
+/// Nom court du format pour le tooltip.
+pub fn format_short(codec: &Codec, imm: Option<Immersive>) -> String {
+    match imm {
+        Some(Immersive::Atmos) => format!("{} Atmos", codec.short()),
+        Some(Immersive::DtsX) => "DTS:X".into(),
+        Some(Immersive::DtsXImax) => "DTS:X IMAX".into(),
+        None => codec.short(),
+    }
 }
 
 /// Débit constant ou variable.

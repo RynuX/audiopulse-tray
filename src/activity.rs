@@ -73,8 +73,32 @@ impl Memory {
     }
 }
 
+/// Navigateurs : leur titre de fenêtre (onglet, vidéo) sert de repère de
+/// changement de média, faute de pouvoir lire l'URL sans extension.
+pub fn is_browser(exe: &str) -> bool {
+    const BROWSERS: [&str; 8] = [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "librewolf.exe",
+        "waterfox.exe",
+    ];
+    let e = exe.to_lowercase();
+    BROWSERS.contains(&e.as_str()) || e.starts_with("opera")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browsers() {
+        assert!(super::is_browser("Firefox.exe"));
+        assert!(super::is_browser("opera_gx.exe"));
+        assert!(!super::is_browser("vlc.exe"));
+    }
+
     use super::*;
 
     const T: f32 = 0.001;

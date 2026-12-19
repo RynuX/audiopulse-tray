@@ -177,9 +177,11 @@ pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
             a.bitrate_kbps = f.bitrate_kbps;
         }
         a.rate_mode = f.rate_mode.or(a.rate_mode);
-        if a.bit_depth.is_none() {
+        if f.bit_depth.is_some() {
             a.bit_depth = f.bit_depth;
         }
+        // VLC 3 ne signale ni Atmos ni DTS:X : seul le fichier le dit.
+        a.immersive = f.immersive.or(a.immersive);
     }
     st.via = "module VLC + fichier".into();
 }
