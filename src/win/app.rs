@@ -923,6 +923,25 @@ fn collector(
                     }
                     let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
                     memory.retain(&names);
+                    // Navigateur : nouvel onglet ou nouvelle vidéo (titre de
+                    // fenêtre changé) = on repart de zéro pour ses canaux.
+                    let browsers: Vec<String> = apps
+                        .iter()
+                        .filter(|a| crate::activity::is_browser(&a.name))
+                        .map(|a| a.name.to_lowercase())
+                        .collect();
+                    for (exe, title) in super::process::window_titles(&browsers) {
+                        let key = format!("titre:{exe}");
+                        let title = Some(title);
+                        match last_titles.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, t)) if *t != title => {
+                                *t = title;
+                                memory.forget_prefix(&exe);
+                            }
+                            Some(_) => {}
+                            None => last_titles.push((key, title)),
+                        }
+                    }
                     WindowsAudio {
                         device_name: w.device_name.clone(),
                         device_id: w.device_id.clone(),

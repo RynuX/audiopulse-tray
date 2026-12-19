@@ -99,7 +99,12 @@ renseigné, et elle ne dit pas quelle piste est active.
 - Détails de piste (débit, CBR/VBR, résolution) : lus dans le fichier comme le fait MediaInfo
   (en-têtes MKV/MP4, statistiques de mkvmerge, première trame AC3/E-AC3/DTS/TrueHD). Un format avec
   perte (Dolby Digital, DD+, DTS, AAC) n'a pas de résolution en bits : rien n'est affiché.
-- Atmos (DD+ JOC, TrueHD Atmos) et DTS:X ne sont pas encore détectés.
+  DTS-HD MA écrit sa résolution dans le flux (lue). TrueHD ne l'écrit pas : seule l'étiquette
+  BitDepth du MKV, si elle existe, est affichée.
+- Atmos (DD+ JOC et TrueHD) et DTS:X (et IMAX Enhanced) sont détectés dans la première trame du
+  fichier. VLC ne les signale pas : il faut un fichier local lisible.
+- Navigateurs : faute d'URL, un changement de titre de fenêtre (onglet, vidéo) remet à zéro les
+  canaux mémorisés.
 - Le bitstream est **déduit** (format Dolby/DTS en lecture et aucun son dans le mixeur), pas mesuré.
 - Un upmix fait par l'ampli (Dolby Surround, Neural:X) est invisible depuis Windows.
 - Les barres « Niveau par canal » sont celles de la sortie, toutes applis confondues ; le plan, lui,

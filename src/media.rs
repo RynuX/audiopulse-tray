@@ -476,6 +476,13 @@ mod mkv {
                 if info.mode.is_some() {
                     t.stream.rate_mode = info.mode;
                 }
+                if info.immersive.is_some() {
+                    t.stream.immersive = info.immersive;
+                }
+                // La résolution écrite dans le flux prime sur celle du conteneur.
+                if info.bit_depth.is_some() {
+                    t.stream.bit_depth = info.bit_depth;
+                }
                 // Débit nominal de la trame (exact pour un flux constant),
                 // sinon on garde le débit moyen des statistiques.
                 let nominal = info.mode == Some(crate::model::RateMode::Cbr) && info.kbps.is_some();
@@ -712,8 +719,25 @@ mod mp4 {
                 "lpcm" | "sowt" | "twos" | "ipcm" | "fpcm" | "in24" | "fl32" => (Codec::Pcm, None),
                 other => (Codec::Unknown(other.to_string()), None),
             };
+            // Atmos sur DD+ : drapeau après la description des sous-flux de dec3.
+            let immersive = if code == "ec-3" {
+                child(ext, b"dec3").and_then(|d| {
+                    let n = (d.get(1)? & 7) as usize + 1;
+                    // 24 bits par sous-flux, 32 s'il a des sous-flux dépendants.
+                    let mut at = 2;
+                    for _ in 0..n {
+                        let num_dep = (d.get(at + 2)? >> 1) & 0xF;
+                        at += if num_dep > 0 { 4 } else { 3 };
+                    }
+                    let flag = d.get(at)? & 1;
+                    (flag == 1).then_some(crate::model::Immersive::Atmos)
+                })
+            } else {
+                None
+            };
             out.push(AudioStream {
                 name: format!("Piste {}", out.len() + 1),
+                immersive,
                 rate_mode: crate::bitstream::mode_of(&codec),
                 codec,
                 channel_mask: mask.or_else(|| mask_for(Some(channelcount))),
@@ -988,6 +1012,15 @@ mod tests {
         assert_eq!(m.tracks[0].codec, Codec::Eac3);
         assert_eq!(m.tracks[0].channel_mask, Some(MASK_7_1));
         assert_eq!(m.tracks[0].sample_rate, Some(48000));
+        assert_eq!(m.tracks[0].immersive, None);
+        // Même piste avec flag_ec3_extension_type_a : Atmos.
+        let atmos = [&dec3[..], &[0x01, 0x10]].concat();
+        let m = inspect_bytes(mp4(audio_entry(b"ec-3", 2, 48000, bx(b"dec3", &atmos)))).unwrap();
+        assert_eq!(m.tracks[0].immersive, Some(crate::model::Immersive::Atmos));
+        assert_eq!(
+            crate::model::format_name(&m.tracks[0].codec, m.tracks[0].immersive),
+            "Dolby Digital Plus (E-AC3) + Atmos"
+        );
     }
 
     #[test]

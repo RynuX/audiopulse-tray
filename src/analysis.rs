@@ -41,6 +41,7 @@ pub struct Inputs<'a> {
 struct Source<'a> {
     status: &'a PlayerStatus,
     codec: Codec,
+    immersive: Option<Immersive>,
     mask: Option<u32>,
     sample_rate: Option<u32>,
     bitrate: Option<u32>,
@@ -131,6 +132,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         Some(Source {
             status: s,
             codec: a.codec.clone(),
+            immersive: a.immersive,
             mask: a.channel_mask,
             sample_rate: a.sample_rate,
             bitrate: a.bitrate_kbps,
@@ -307,8 +309,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 line.push(khz(sr));
             }
             match (s.bitrate, s.rate_mode) {
-                (Some(b), Some(m)) => line.push(format!("{b} kb/s {}", m.label())),
-                (Some(b), None) => line.push(format!("{b} kb/s")),
+                (Some(b), Some(m)) => line.push(format!("{b} kbps {}", m.label())),
+                (Some(b), None) => line.push(format!("{b} kbps")),
                 (None, Some(m)) => line.push(m.label().to_string()),
                 (None, None) => {}
             }
@@ -335,8 +337,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             stages.push(Stage {
                 step: "1 · Ce que joue l'app",
                 via: format!("{} ({})", s.status.player, s.status.via),
-                codec_badge: Some(s.codec.display().to_uppercase()),
-                title: format!("{}{}", s.codec.display(), layout),
+                codec_badge: Some(format_name(&s.codec, s.immersive).to_uppercase()),
+                title: format!("{}{}", format_name(&s.codec, s.immersive), layout),
                 line: line.join(" · "),
                 sub: sub.join(" · "),
                 arrow: None,
@@ -561,7 +563,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     let mut lines: Vec<String> = Vec::new();
     lines.push(match (&source, &player_error) {
         (Some(s), _) => {
-            let mut l = format!("{} ▶ {}", s.status.player, s.codec.short());
+            let mut l = format!(
+                "{} ▶ {}",
+                s.status.player,
+                format_short(&s.codec, s.immersive)
+            );
             if let Some(m) = s.mask {
                 l.push(' ');
                 l.push_str(&Layout::from_mask(m).label());
@@ -657,7 +663,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                             None => format!("Piste {}", i + 1),
                         };
                     }
-                    let mut d = a.codec.display();
+                    let mut d = format_name(&a.codec, a.immersive);
                     if let Some(m) = a.channel_mask {
                         d.push(' ');
                         d.push_str(&Layout::from_mask(m).label());
@@ -666,7 +672,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                         d.push_str(&format!(" · {}", khz(sr)));
                     }
                     if let Some(b) = a.bitrate_kbps {
-                        d.push_str(&format!(" · {b} kb/s"));
+                        d.push_str(&format!(" · {b} kbps"));
                     }
                     TrackRow {
                         label,
@@ -1209,7 +1215,7 @@ mod tests {
         let s = run(&cfg, &v, &w);
         assert_eq!(s.badge, "5.1");
         assert_eq!(s.stages[0].title, "Dolby Digital Plus (E-AC3) 5.1");
-        assert_eq!(s.stages[0].line, "6 canaux · 48 kHz · 640 kb/s CBR");
+        assert_eq!(s.stages[0].line, "6 canaux · 48 kHz · 640 kbps CBR");
     }
 
     #[test]

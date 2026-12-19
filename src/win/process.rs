@@ -65,3 +65,65 @@ pub fn exe_name(pid: u32) -> Option<String> {
         path.rsplit(['\\', '/']).next().map(str::to_string)
     }
 }
+
+/// Titres des fenêtres visibles de chaque exécutable demandé (noms en
+/// minuscules), triés et joints : change quand l'onglet ou la vidéo change.
+pub fn window_titles(exes: &[String]) -> Vec<(String, String)> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+
+    unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let out = &mut *(lp.0 as *mut Vec<(u32, String)>);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let n = GetWindowTextLengthW(hwnd);
+        if n <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; n as usize + 1];
+        let got = GetWindowTextW(hwnd, &mut buf);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if got > 0 && pid != 0 {
+            out.push((pid, String::from_utf16_lossy(&buf[..got as usize])));
+        }
+        BOOL(1)
+    }
+
+    if exes.is_empty() {
+        return Vec::new();
+    }
+    let mut wins: Vec<(u32, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut wins as *mut _ as isize));
+    }
+    let mut names: Vec<(u32, Option<String>)> = Vec::new();
+    let mut out: Vec<(String, Vec<String>)> =
+        exes.iter().map(|e| (e.clone(), Vec::new())).collect();
+    for (pid, title) in wins {
+        let name = match names.iter().find(|(p, _)| *p == pid) {
+            Some((_, n)) => n.clone(),
+            None => {
+                let n = exe_name(pid).map(|s| s.to_lowercase());
+                names.push((pid, n.clone()));
+                n
+            }
+        };
+        if let Some(n) = name {
+            if let Some((_, t)) = out.iter_mut().find(|(e, _)| *e == n) {
+                t.push(title);
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(e, mut t)| {
+            t.sort();
+            (e, t.join("\n"))
+        })
+        .collect()
+}

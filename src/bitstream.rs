@@ -1,8 +1,42 @@
 //! En-têtes de trames audio (comme MediaInfo) : débit nominal, débit
-//! constant ou variable, extensions DTS-HD. On ne lit que les premiers
-//! octets d'une trame, jamais le flux complet.
+//! constant ou variable, extensions DTS-HD, Atmos et DTS:X, résolution
+//! des formats sans perte. On ne lit que les en-têtes d'une trame, jamais
+//! le flux complet. Positions des champs : ETSI TS 102 366 (E-AC3), et le
+//! code de FFmpeg (ac3_parser.c, mlp_parse.c, mlpdec.c, dca_xll.c).
 
-use crate::model::{Codec, RateMode};
+use crate::model::{Codec, Immersive, RateMode};
+
+/// Lecteur de bits, poids fort d'abord.
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Bits { data, pos: 0 }
+    }
+
+    fn get(&mut self, n: usize) -> Option<u32> {
+        let mut v: u32 = 0;
+        for _ in 0..n {
+            let byte = *self.data.get(self.pos / 8)?;
+            let bit = (byte >> (7 - self.pos % 8)) & 1;
+            v = (v << 1) | bit as u32;
+            self.pos += 1;
+        }
+        Some(v)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        self.get(1).map(|b| b == 1)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        self.pos += n;
+        (self.pos <= self.data.len() * 8).then_some(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrameInfo {
@@ -13,6 +47,10 @@ pub struct FrameInfo {
     pub codec: Option<Codec>,
     /// Extension sans perte (DTS-HD MA, TrueHD).
     pub lossless: bool,
+    /// Atmos ou DTS:X signalé dans la trame.
+    pub immersive: Option<Immersive>,
+    /// Résolution écrite dans le flux (DTS-HD MA, MLP).
+    pub bit_depth: Option<u32>,
 }
 
 /// Mode de débit propre au format, quand il ne dépend pas de l'encodeur.
@@ -46,6 +84,7 @@ pub fn dolby(payload: &[u8]) -> Option<FrameInfo> {
     let mut duration_s: Option<f64> = None;
     let mut is_eac3 = false;
     let mut frames = 0;
+    let mut atmos = false;
     while i + 6 <= payload.len() && payload[i] == 0x0B && payload[i + 1] == 0x77 {
         let bsid = payload[i + 5] >> 3;
         if bsid <= 10 {
@@ -56,7 +95,7 @@ pub fn dolby(payload: &[u8]) -> Option<FrameInfo> {
                 kbps: Some(kbps),
                 mode: Some(RateMode::Cbr),
                 codec: Some(Codec::Ac3),
-                lossless: false,
+                ..Default::default()
             });
         }
         if !(11..=16).contains(&bsid) {
@@ -70,6 +109,9 @@ pub fn dolby(payload: &[u8]) -> Option<FrameInfo> {
         }
         let frmsiz = (((payload[i + 2] & 7) as usize) << 8) | payload[i + 3] as usize;
         let bytes = (frmsiz + 1) * 2;
+        if frames == 0 && strmtyp == 0 && substreamid == 0 {
+            atmos = eac3_atmos(&payload[i..]) == Some(true);
+        }
         let fscod = payload[i + 4] >> 6;
         let (rate, blocks) = if fscod == 3 {
             let fscod2 = (payload[i + 4] >> 4) & 3;
@@ -99,8 +141,118 @@ pub fn dolby(payload: &[u8]) -> Option<FrameInfo> {
         kbps: Some((total_bits / d / 1000.0).round() as u32),
         mode: Some(RateMode::Cbr),
         codec: Some(Codec::Eac3),
-        lossless: false,
+        immersive: atmos.then_some(Immersive::Atmos),
+        ..Default::default()
     })
+}
+
+/// Atmos sur Dolby Digital Plus (JOC) : bit `flag_ec3_extension_type_a` en
+/// tête des infos additionnelles (addbsi) du flux indépendant 0. Il faut
+/// parcourir tout le bsi pour l'atteindre.
+fn eac3_atmos(frame: &[u8]) -> Option<bool> {
+    let mut b = Bits::new(frame);
+    b.skip(16)?; // synchro
+    let strmtyp = b.get(2)?;
+    b.skip(3 + 11)?; // substreamid, frmsiz
+    let fscod = b.get(2)?;
+    let numblks = if fscod == 3 {
+        b.skip(2)?;
+        6
+    } else {
+        [1, 2, 3, 6][b.get(2)? as usize]
+    };
+    let acmod = b.get(3)?;
+    let lfeon = b.flag()?;
+    b.skip(5)?; // bsid
+    let dual = if acmod == 0 { 2 } else { 1 };
+    for _ in 0..dual {
+        b.skip(5)?; // dialnorm
+        if b.flag()? {
+            b.skip(8)?; // compr
+        }
+    }
+    if strmtyp == 1 && b.flag()? {
+        b.skip(16)?; // chanmap
+    }
+    if b.flag()? {
+        // mixmdate
+        if acmod > 2 {
+            b.skip(2)?; // dmixmod
+            if acmod & 1 == 1 {
+                b.skip(6)?; // ltrtcmixlev, lorocmixlev
+            }
+            if acmod & 4 == 4 {
+                b.skip(6)?; // ltrtsurmixlev, lorosurmixlev
+            }
+        }
+        if lfeon && b.flag()? {
+            b.skip(5)?; // lfemixlevcod
+        }
+        if strmtyp == 0 {
+            for _ in 0..dual {
+                if b.flag()? {
+                    b.skip(6)?; // pgmscl
+                }
+            }
+            if b.flag()? {
+                b.skip(6)?; // extpgmscl
+            }
+            match b.get(2)? {
+                1 => b.skip(5)?,
+                2 => b.skip(12)?,
+                3 => {
+                    let len = b.get(5)? as usize;
+                    b.skip((len + 2) * 8)?;
+                }
+                _ => {}
+            }
+            if acmod < 2 {
+                for _ in 0..dual {
+                    if b.flag()? {
+                        b.skip(14)?; // panmean, paninfo
+                    }
+                }
+            }
+            if b.flag()? {
+                // frmmixcfginfoe
+                for _ in 0..numblks {
+                    if numblks == 1 || b.flag()? {
+                        b.skip(5)?;
+                    }
+                }
+            }
+        }
+    }
+    if b.flag()? {
+        // infomdate
+        b.skip(3 + 2)?; // bsmod, copyrightb, origbs
+        if acmod == 2 {
+            b.skip(4)?; // dsurmod, dheadphonmod
+        }
+        if acmod >= 6 {
+            b.skip(2)?; // dsurexmod
+        }
+        for _ in 0..dual {
+            if b.flag()? {
+                b.skip(8)?; // mixlevel, roomtyp, adconvtyp
+            }
+        }
+        if fscod < 3 {
+            b.skip(1)?; // sourcefscod
+        }
+    }
+    if strmtyp == 0 && numblks != 6 {
+        b.skip(1)?; // convsync
+    }
+    if strmtyp == 2 && (numblks == 6 || b.flag()?) {
+        b.skip(6)?; // frmsizecod
+    }
+    if !b.flag()? {
+        return Some(false); // pas d'addbsi
+    }
+    b.skip(6)?; // addbsil
+    b.skip(7)?;
+    b.flag()
 }
 
 /// Débits DTS (kb/s) par code RATE (0 = ouvert, ignoré).
@@ -109,11 +261,12 @@ const DTS_KBPS: [u32; 29] = [
     1280, 1344, 1408, 1411, 1472, 1536, 1920, 2048, 3072, 3840,
 ];
 
-/// DTS : débit du cœur, et extensions DTS-HD (sous-flux, XLL sans perte).
+/// DTS : débit du cœur, et extensions DTS-HD (sous-flux, XLL sans perte),
+/// résolution et DTS:X lus dans l'extension sans perte.
 pub fn dts(payload: &[u8]) -> Option<FrameInfo> {
     let core = find(payload, &[0x7F, 0xFE, 0x80, 0x01], 64);
     let hd = find(payload, &[0x64, 0x58, 0x20, 0x25], payload.len());
-    let lossless = find(payload, &[0x41, 0xA2, 0x95, 0x47], payload.len()).is_some();
+    let xll = find(payload, &[0x41, 0xA2, 0x95, 0x47], payload.len());
     if core.is_none() && hd.is_none() {
         return None;
     }
@@ -130,28 +283,90 @@ pub fn dts(payload: &[u8]) -> Option<FrameInfo> {
     } else {
         Codec::Dts
     };
+    let (bit_depth, immersive) = match xll {
+        Some(x) => (xll_bit_depth(&payload[x..]), dts_x(&payload[x..])),
+        None => (None, None),
+    };
     Some(FrameInfo {
         // Avec une extension, le débit du cœur n'est qu'une partie du total.
         kbps: if hd.is_some() { None } else { core_kbps },
-        mode: Some(if lossless {
+        mode: Some(if xll.is_some() {
             RateMode::Vbr
         } else {
             RateMode::Cbr
         }),
         codec: Some(codec),
-        lossless,
+        lossless: xll.is_some(),
+        immersive,
+        bit_depth,
     })
 }
 
-/// TrueHD / MLP : synchro majeure en tête d'unité d'accès.
+/// Résolution PCM du premier jeu de canaux de l'extension XLL (DTS-HD MA).
+/// `xll` commence à la synchro XLL.
+fn xll_bit_depth(xll: &[u8]) -> Option<u32> {
+    let mut b = Bits::new(xll);
+    b.skip(32 + 4)?; // synchro, version
+    let header_size = b.get(8)? as usize + 1;
+    // Le sous-en-tête du premier jeu de canaux suit l'en-tête commun.
+    let mut c = Bits::new(xll.get(header_size..)?);
+    c.skip(10)?; // taille du sous-en-tête
+    let nchannels = c.get(4)? as usize + 1;
+    c.skip(nchannels)?; // type de résidu par canal
+    let pcm = c.get(5)? + 1;
+    let storage = c.get(5)? + 1;
+    (matches!(storage, 16 | 20 | 24) && pcm <= storage && pcm >= 8).then_some(pcm)
+}
+
+/// DTS:X : données de hauteur ajoutées à la fin de la trame XLL, avec leur
+/// propre synchro, alignée sur 32 bits depuis le début de l'extension.
+fn dts_x(xll: &[u8]) -> Option<Immersive> {
+    xll.chunks_exact(4).skip(1).find_map(|w| {
+        let v = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+        if v == 0x0200_0850 {
+            Some(Immersive::DtsX)
+        } else if v >> 1 == 0xF140_00D0 >> 1 {
+            Some(Immersive::DtsXImax)
+        } else {
+            None
+        }
+    })
+}
+
+/// TrueHD / MLP : synchro majeure en tête d'unité d'accès. Atmos = un
+/// quatrième sous-flux qui porte une présentation 16 canaux.
 pub fn truehd(payload: &[u8]) -> Option<FrameInfo> {
-    find(payload, &[0xF8, 0x72, 0x6F, 0xBA], 64)
+    let s = find(payload, &[0xF8, 0x72, 0x6F, 0xBA], 64)
         .or_else(|| find(payload, &[0xF8, 0x72, 0x6F, 0xBB], 64))?;
+    let h = payload.get(s..s + 18);
+    let mut immersive = None;
+    let mut bit_depth = None;
+    if let Some(h) = h {
+        if h[3] == 0xBA {
+            // Après la synchro : 32 bits de format, 48 bits de signature et
+            // drapeaux, 16 bits de débit crête, puis nombre de sous-flux.
+            let num_substreams = h[16] >> 4;
+            let substream_info = h[17];
+            if num_substreams == 4 && substream_info >> 7 == 1 {
+                immersive = Some(Immersive::Atmos);
+            }
+        } else {
+            // MLP : quantification du groupe 1 écrite dans l'en-tête.
+            bit_depth = match h[4] >> 4 {
+                0 => Some(16),
+                1 => Some(20),
+                2 => Some(24),
+                _ => None,
+            };
+        }
+    }
     Some(FrameInfo {
         kbps: None,
         mode: Some(RateMode::Vbr),
         codec: Some(Codec::TrueHd),
         lossless: true,
+        immersive,
+        bit_depth,
     })
 }
 
@@ -228,5 +443,137 @@ mod tests {
         assert!(i.lossless);
         assert_eq!(i.mode, Some(RateMode::Vbr));
         assert_eq!(i.kbps, None);
+    }
+
+    /// Écrit des champs de bits, poids fort d'abord.
+    #[derive(Default)]
+    struct W {
+        bits: Vec<u8>,
+    }
+    impl W {
+        fn put(&mut self, n: usize, v: u32) -> &mut Self {
+            for k in (0..n).rev() {
+                self.bits.push(((v >> k) & 1) as u8);
+            }
+            self
+        }
+        fn bytes(&self, total: usize) -> Vec<u8> {
+            let mut out = vec![0u8; total];
+            for (k, b) in self.bits.iter().enumerate() {
+                out[k / 8] |= b << (7 - k % 8);
+            }
+            out
+        }
+    }
+
+    /// En-tête E-AC3 5.1, flux indépendant, 6 blocs, 640 kb/s, avec ou sans
+    /// Atmos. Les métadonnées de mixage et d'information sont présentes pour
+    /// exercer tout le chemin du bsi.
+    fn eac3_bsi(atmos: Option<bool>) -> Vec<u8> {
+        let mut w = W::default();
+        w.put(16, 0x0B77).put(2, 0).put(3, 0).put(11, 1279);
+        w.put(2, 0).put(2, 3); // 48 kHz, 6 blocs
+        w.put(3, 7).put(1, 1).put(5, 16); // 3/2 + LFE, bsid 16
+        w.put(5, 27).put(1, 1).put(8, 0xAA); // dialnorm, compr
+                                             // mixmdate : dmixmod, niveaux centre et surround, LFE, programme.
+        w.put(1, 1).put(2, 1).put(6, 0x15).put(6, 0x2A);
+        w.put(1, 1).put(5, 10);
+        w.put(1, 1).put(6, 3).put(1, 0);
+        w.put(2, 3).put(5, 1).put(24, 0xABCDEF); // mixdef 3 : (1+2)×8 bits
+        w.put(1, 1);
+        for _ in 0..6 {
+            w.put(1, 1).put(5, 0x11);
+        }
+        // infomdate : bsmod, copyright, dsurexmod (acmod ≥ 6), audprodi, sourcefscod.
+        w.put(1, 1)
+            .put(3, 0)
+            .put(2, 3)
+            .put(2, 0)
+            .put(1, 1)
+            .put(8, 0x55)
+            .put(1, 0);
+        match atmos {
+            None => {
+                w.put(1, 0);
+            }
+            Some(a) => {
+                w.put(1, 1).put(6, 1).put(7, 0).put(1, a as u32).put(8, 16);
+            }
+        }
+        w.bytes(2560)
+    }
+
+    #[test]
+    fn eac3_atmos_flag() {
+        let i = dolby(&eac3_bsi(Some(true))).unwrap();
+        assert_eq!(i.immersive, Some(Immersive::Atmos));
+        assert_eq!(i.kbps, Some(640));
+        assert_eq!(dolby(&eac3_bsi(Some(false))).unwrap().immersive, None);
+        assert_eq!(dolby(&eac3_bsi(None)).unwrap().immersive, None);
+    }
+
+    #[test]
+    fn eac3_real_frame_from_ffmpeg() {
+        // Trame produite par l'encodeur E-AC3 de FFmpeg (5.1, 640 kb/s).
+        let f = include_bytes!("../tests/data/ffmpeg-5.1.eac3");
+        let i = dolby(f).unwrap();
+        assert_eq!(i.kbps, Some(640));
+        assert_eq!(i.immersive, None);
+        assert_eq!(eac3_atmos(f), Some(false));
+    }
+
+    #[test]
+    fn truehd_real_and_atmos() {
+        // Unité d'accès de l'encodeur TrueHD de FFmpeg : 5.1, 2 sous-flux.
+        let f = include_bytes!("../tests/data/ffmpeg-5.1.thd");
+        let i = truehd(f).unwrap();
+        assert_eq!(i.immersive, None);
+        assert_eq!(i.bit_depth, None);
+        // Même en-tête avec 4 sous-flux et présentation 16 canaux : Atmos.
+        let mut a = f.to_vec();
+        a[4 + 16] = 0x40 | (a[4 + 16] & 0x0F);
+        a[4 + 17] |= 0x80;
+        assert_eq!(truehd(&a).unwrap().immersive, Some(Immersive::Atmos));
+        // MLP (0xBB) : quantification 24 bits écrite dans l'en-tête.
+        let mut m = f.to_vec();
+        m[7] = 0xBB;
+        m[8] = 0x22;
+        assert_eq!(truehd(&m).unwrap().bit_depth, Some(24));
+    }
+
+    /// Cœur DTS + sous-flux DTS-HD + XLL avec un jeu de canaux, puis la
+    /// synchro de hauteur DTS:X si demandée.
+    fn dts_ma(pcm_bits: u32, x: Option<u32>) -> Vec<u8> {
+        let mut out = vec![0x7F, 0xFE, 0x80, 0x01];
+        out.extend([0u8; 12]);
+        out.extend([0x64, 0x58, 0x20, 0x25, 0, 0, 0, 0]);
+        let mut w = W::default();
+        w.put(32, 0x41A2_9547).put(4, 0).put(8, 11); // en-tête commun : 12 octets
+        let mut xll = w.bytes(12);
+        let mut c = W::default();
+        c.put(10, 20)
+            .put(4, 5)
+            .put(6, 0)
+            .put(5, pcm_bits - 1)
+            .put(5, 23);
+        xll.extend(c.bytes(8));
+        xll.extend([0u8; 12]);
+        if let Some(sync) = x {
+            xll.extend(sync.to_be_bytes());
+        }
+        out.extend(xll);
+        out
+    }
+
+    #[test]
+    fn dts_hd_ma_depth_and_dts_x() {
+        let i = dts(&dts_ma(24, None)).unwrap();
+        assert_eq!(i.bit_depth, Some(24));
+        assert_eq!(i.immersive, None);
+        assert_eq!(dts(&dts_ma(16, None)).unwrap().bit_depth, Some(16));
+        let x = dts(&dts_ma(24, Some(0x0200_0850))).unwrap();
+        assert_eq!(x.immersive, Some(Immersive::DtsX));
+        let imax = dts(&dts_ma(24, Some(0xF140_00D1))).unwrap();
+        assert_eq!(imax.immersive, Some(Immersive::DtsXImax));
     }
 }
