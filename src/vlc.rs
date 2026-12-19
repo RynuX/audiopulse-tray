@@ -234,11 +234,16 @@ fn parse_stream(name: &str, fields: &[(&str, &str)]) -> Option<AudioStream> {
         }
     }
 
+    // Un « Type » explicite (sous-titres, vidéo) l'emporte : un codec de
+    // sous-titres inconnu (« bdpg ») ne doit pas passer pour de l'audio.
     let audio = (codec.is_some() || is_audio_type || sample_rate.is_some())
-        && !(is_other_type && codec.is_none());
+        && !(is_other_type && (codec.is_none() || !is_audio_type));
     if !audio {
         return None;
     }
+    // VLC 3 n'écrit souvent que les canaux décodés (le démuxeur MKV ne
+    // remplit pas ceux de la source) : à défaut, ce sont les meilleurs.
+    let channel_mask = channel_mask.or(decoded_mask);
     Some(AudioStream {
         name: name.to_string(),
         codec: codec.unwrap_or(Codec::Unknown(String::new())),
@@ -390,6 +395,28 @@ mod tests {
                     "Taux d'échantillonnage": "48000 Hz", "Langue": "Français" }
       } }
     }"#;
+
+    #[test]
+    fn subtitles_are_not_audio() {
+        let pgs = [
+            ("Type", "Sous-titres"),
+            ("Codec", "Sous-titres PGS (bdpg)"),
+            ("Langue", "Français"),
+        ];
+        assert!(parse_stream("Flux 3", &pgs).is_none());
+        // Seuls les canaux décodés sont connus : ils servent de canaux source.
+        let a = parse_stream(
+            "Flux 1",
+            &[
+                ("Type", "Audio"),
+                ("Codec", "TrueHD Audio (mlp )"),
+                ("Canaux décodés", "3F2M2R/LFE"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(a.channel_mask, Some(channels::MASK_7_1));
+        assert_eq!(a.decoded_mask, None);
+    }
 
     #[test]
     fn parses_english_status() {

@@ -159,7 +159,10 @@ pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
             file.in_order.iter().enumerate().position(|(k, f)| {
                 !used[k]
                     && family(&f.codec) == family(&a.codec)
-                    && f.channel_mask.map(u32::count_ones) == a.channel_mask.map(u32::count_ones)
+                    && match (f.channel_mask, a.channel_mask) {
+                        (Some(x), Some(y)) => x.count_ones() == y.count_ones(),
+                        _ => true,
+                    }
             })
         };
         let Some(j) = j else { continue };
@@ -168,7 +171,8 @@ pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
         if family(&f.codec) != family(&a.codec) {
             continue;
         }
-        if a.codec == crate::model::Codec::Dts && f.codec == crate::model::Codec::DtsHd {
+        // Le fichier précise le DTS (cœur, HD, MA) que VLC nomme « dts ».
+        if a.codec.is_dts() && f.codec.is_dts() && a.codec != f.codec {
             a.codec = f.codec.clone();
         }
         // Le fichier donne le débit nominal (CBR) ou moyen : plus fiable que
@@ -177,6 +181,21 @@ pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
             a.bitrate_kbps = f.bitrate_kbps;
         }
         a.rate_mode = f.rate_mode.or(a.rate_mode);
+        // Canaux d'origine de la piste (un 7.1 reste un 7.1 même si VLC
+        // ne le dit pas) : c'est ce qui permet de voir la fusion.
+        if let Some(fm) = f.channel_mask {
+            if a.channel_mask
+                .is_none_or(|m| m.count_ones() < fm.count_ones())
+            {
+                a.channel_mask = Some(fm);
+            }
+        }
+        if a.decoded_mask == a.channel_mask {
+            a.decoded_mask = None;
+        }
+        if a.sample_rate.is_none() {
+            a.sample_rate = f.sample_rate;
+        }
         if f.bit_depth.is_some() {
             a.bit_depth = f.bit_depth;
         }
@@ -190,7 +209,7 @@ fn family(c: &crate::model::Codec) -> u8 {
     use crate::model::Codec::*;
     match c {
         Ac3 | Eac3 => 1,
-        Dts | DtsHd => 2,
+        Dts | DtsCore | DtsHd | DtsHdMa => 2,
         TrueHd => 3,
         Aac => 4,
         Flac => 5,
@@ -475,6 +494,38 @@ mod tests {
         assert_eq!(a.bit_depth, Some(24));
         assert_eq!(a.bitrate_kbps, Some(4200));
         assert_eq!(s.audio[0].bitrate_kbps, Some(192));
+    }
+
+    #[test]
+    fn enrich_fills_source_channels_and_atmos() {
+        let mut s = parse_now(NOW).unwrap();
+        for a in &mut s.audio {
+            a.channel_mask = None;
+        }
+        let file = crate::media::MediaAudio {
+            tracks: Vec::new(),
+            in_order: vec![
+                crate::model::AudioStream {
+                    codec: Codec::Ac3,
+                    channel_mask: Some(MASK_5_1),
+                    ..Default::default()
+                },
+                crate::model::AudioStream {
+                    codec: Codec::DtsHd,
+                    channel_mask: Some(crate::channels::MASK_7_1),
+                    immersive: Some(crate::model::Immersive::DtsX),
+                    ..Default::default()
+                },
+                crate::model::AudioStream {
+                    codec: Codec::Ac3,
+                    ..Default::default()
+                },
+            ],
+        };
+        enrich(&mut s, &file);
+        let a = s.main_audio().unwrap();
+        assert_eq!(a.channel_mask, Some(crate::channels::MASK_7_1));
+        assert_eq!(a.immersive, Some(crate::model::Immersive::DtsX));
     }
 
     #[test]

@@ -124,7 +124,11 @@ pub enum Codec {
     Ac3,
     Eac3,
     Dts,
+    /// Cœur DTS d'une piste DTS-HD (1509 kb/s), sans ses extensions.
+    DtsCore,
     DtsHd,
+    /// DTS-HD avec extension sans perte (XLL).
+    DtsHdMa,
     TrueHd,
     Aac,
     Flac,
@@ -162,9 +166,18 @@ impl Codec {
             | "u8" | "pcm" | "twos" | "sowt" | "fl32" => Codec::Pcm,
             "h264" | "avc1" | "hevc" | "h265" | "hev1" | "hvc1" | "vp9" | "vp90" | "av01"
             | "mpgv" | "mp4v" | "wvc1" | "subt" | "ssa" | "tx3g" | "spu" | "dvbs" | "pgs"
-            | "vc1" => Codec::NotAudio,
+            | "vc1" | "bdpg" | "dvbt" | "webv" | "wvtt" | "ttml" | "c608" | "c708" | "scte" => {
+                Codec::NotAudio
+            }
             other => Codec::Unknown(other.to_string()),
         }
+    }
+
+    pub fn is_dts(&self) -> bool {
+        matches!(
+            self,
+            Codec::Dts | Codec::DtsCore | Codec::DtsHd | Codec::DtsHdMa
+        )
     }
 
     pub fn is_audio(&self) -> bool {
@@ -175,7 +188,13 @@ impl Codec {
     pub fn is_bitstreamable(&self) -> bool {
         matches!(
             self,
-            Codec::Ac3 | Codec::Eac3 | Codec::Dts | Codec::DtsHd | Codec::TrueHd
+            Codec::Ac3
+                | Codec::Eac3
+                | Codec::Dts
+                | Codec::DtsCore
+                | Codec::DtsHd
+                | Codec::DtsHdMa
+                | Codec::TrueHd
         )
     }
 
@@ -186,7 +205,9 @@ impl Codec {
             Codec::Ac3 => "Dolby Digital (AC3)".into(),
             Codec::Eac3 => "Dolby Digital Plus (E-AC3)".into(),
             Codec::Dts => "DTS".into(),
+            Codec::DtsCore => "DTS Core".into(),
             Codec::DtsHd => "DTS-HD".into(),
+            Codec::DtsHdMa => "DTS-HD Master Audio".into(),
             Codec::TrueHd => "Dolby TrueHD".into(),
             Codec::Aac => "AAC".into(),
             Codec::Flac => "FLAC".into(),
@@ -207,6 +228,7 @@ impl Codec {
             Codec::Ac3 => "Dolby Digital".into(),
             Codec::Eac3 => "Dolby Digital Plus".into(),
             Codec::TrueHd => "Dolby TrueHD".into(),
+            Codec::DtsHdMa => "DTS-HD MA".into(),
             other => other.display(),
         }
     }
