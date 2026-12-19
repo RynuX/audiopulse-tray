@@ -167,7 +167,8 @@ timeout_ms = {vlc_timeout}
 [mpc]
 # MPC-HC / MPC-BE : Options › Lecteur › Interface Web › « Écouter sur le port 13579 ».
 # L'interface web ne donne pas le codec : il est lu dans l'en-tête du fichier
-# (MKV, MP4), une seule fois par fichier. read_files = false pour s'en passer.
+# (MKV, MP4), une seule fois par fichier. Ce réglage vaut aussi pour VLC
+# (débit, CBR/VBR, résolution). read_files = false pour s'en passer.
 enabled = {mpc_enabled}
 url = "{mpc_url}"
 timeout_ms = {mpc_timeout}

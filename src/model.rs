@@ -11,7 +11,7 @@ pub enum PlayState {
 }
 
 /// Un flux audio du média en cours, tel que le lecteur ou le fichier le décrit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AudioStream {
     pub name: String,
     pub codec: Codec,
@@ -19,6 +19,30 @@ pub struct AudioStream {
     pub sample_rate: Option<u32>,
     pub bitrate_kbps: Option<u32>,
     pub language: Option<String>,
+    /// Résolution (bits par échantillon) : seulement pour les formats sans
+    /// perte ou PCM ; un format avec perte (AC3, AAC…) n'en a pas.
+    pub bit_depth: Option<u32>,
+    pub rate_mode: Option<RateMode>,
+    /// Canaux en sortie du décodeur du lecteur, s'ils diffèrent de la source
+    /// (le lecteur a fait lui-même un downmix ou un upmix).
+    pub decoded_mask: Option<u32>,
+    pub decoded_rate: Option<u32>,
+}
+
+/// Débit constant ou variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateMode {
+    Cbr,
+    Vbr,
+}
+
+impl RateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            RateMode::Cbr => "CBR",
+            RateMode::Vbr => "VBR",
+        }
+    }
 }
 
 /// Lecteur compatible et ce qu'il joue.
@@ -37,6 +61,8 @@ pub struct PlayerStatus {
     pub track_note: Option<String>,
     /// Index dans `audio` de la piste réellement jouée, si le lecteur le dit.
     pub active: Option<usize>,
+    /// Fichier local en lecture, pour en lire les détails (débit, résolution).
+    pub file: Option<String>,
 }
 
 impl PlayerStatus {
@@ -78,6 +104,12 @@ pub enum Codec {
     Unknown(String),
     /// Code reconnu comme non audio (vidéo, sous-titres).
     NotAudio,
+}
+
+impl Default for Codec {
+    fn default() -> Self {
+        Codec::Unknown(String::new())
+    }
 }
 
 impl Codec {

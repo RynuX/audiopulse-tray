@@ -2,7 +2,9 @@
 //! MP4/MOV), sans dépendance externe. Sert au collecteur MPC, dont
 //! l'interface web ne donne que le chemin du fichier.
 //!
-//! On ne lit que les en-têtes (quelques Mo au plus) : jamais le flux.
+//! On lit les en-têtes, les étiquettes de statistiques (débit moyen écrit par
+//! mkvmerge) et la première trame de chaque piste (débit nominal, extensions
+//! DTS-HD), comme MediaInfo : quelques Mo au plus, jamais le flux entier.
 
 use crate::channels::{self, BL, BR, FC, FL, FR, LFE, SL, SR};
 use crate::model::{AudioStream, Codec};
@@ -17,6 +19,8 @@ const MAX_HEADER: u64 = 8 * 1024 * 1024;
 pub struct MediaAudio {
     /// Pistes audio, la piste « par défaut » du fichier en premier.
     pub tracks: Vec<AudioStream>,
+    /// Les mêmes, dans l'ordre du fichier (celui des pistes de VLC).
+    pub in_order: Vec<AudioStream>,
 }
 
 pub fn inspect(path: &Path) -> Result<MediaAudio, String> {
@@ -69,6 +73,28 @@ mod mkv {
     const SAMPLING: u32 = 0xB5;
     const OUT_SAMPLING: u32 = 0x78B5;
     const CHANNELS: u32 = 0x9F;
+    const BIT_DEPTH: u32 = 0x6264;
+    const TRACK_NUMBER: u32 = 0xD7;
+    const TRACK_UID: u32 = 0x73C5;
+    const TAGS: u32 = 0x1254_C367;
+    const TAG: u32 = 0x7373;
+    const TARGETS: u32 = 0x63C0;
+    const TAG_TRACK_UID: u32 = 0x63C5;
+    const SIMPLE_TAG: u32 = 0x67C8;
+    const TAG_NAME: u32 = 0x45A3;
+    const TAG_STRING: u32 = 0x4487;
+    const SIMPLE_BLOCK: u32 = 0xA3;
+    const BLOCK_GROUP: u32 = 0xA0;
+    const BLOCK: u32 = 0xA1;
+    /// Données lues au début du premier cluster pour trouver une trame par piste.
+    const CLUSTER_PEEK: usize = 4 * 1024 * 1024;
+
+    pub struct RawTrack {
+        pub stream: AudioStream,
+        pub default: bool,
+        pub number: u64,
+        pub uid: u64,
+    }
 
     /// Lit un entier à longueur variable EBML. `keep_marker` pour les IDs.
     fn vint(r: &mut impl Read, keep_marker: bool) -> Option<(u64, usize, bool)> {
@@ -182,7 +208,7 @@ mod mkv {
         Ok(buf)
     }
 
-    pub fn parse_tracks(buf: &[u8]) -> Vec<(AudioStream, bool)> {
+    pub fn parse_tracks(buf: &[u8]) -> Vec<RawTrack> {
         let mut out = Vec::new();
         for (id, entry) in children(buf) {
             if id != TRACK_ENTRY {
@@ -197,8 +223,13 @@ mod mkv {
             let mut sr: Option<f64> = None;
             let mut out_sr: Option<f64> = None;
             let mut ch: Option<u32> = None;
+            let mut depth: Option<u32> = None;
+            let mut number = 0u64;
+            let mut uid = 0u64;
             for (cid, d) in children(entry) {
                 match cid {
+                    TRACK_NUMBER => number = uint(d),
+                    TRACK_UID => uid = uint(d),
                     TRACK_TYPE => kind = uint(d),
                     CODEC_ID => codec = string(d),
                     LANGUAGE => lang = Some(string(d)),
@@ -211,6 +242,7 @@ mod mkv {
                                 SAMPLING => sr = float(ad),
                                 OUT_SAMPLING => out_sr = float(ad),
                                 CHANNELS => ch = Some(uint(ad) as u32),
+                                BIT_DEPTH => depth = Some(uint(ad) as u32).filter(|b| *b > 0),
                                 _ => {}
                             }
                         }
@@ -229,18 +261,35 @@ mod mkv {
                     _ => l,
                 })
                 .or(name);
-            out.push((
-                AudioStream {
+            let codec = codec_from_id(&codec);
+            // Un format avec perte n'a pas de résolution, même si l'élément est là.
+            let lossy = matches!(
+                codec,
+                Codec::Ac3
+                    | Codec::Eac3
+                    | Codec::Dts
+                    | Codec::Aac
+                    | Codec::Mp3
+                    | Codec::Opus
+                    | Codec::Vorbis
+            );
+            out.push(RawTrack {
+                stream: AudioStream {
                     name: format!("Piste {}", out.len() + 1),
-                    codec: codec_from_id(&codec),
+                    rate_mode: crate::bitstream::mode_of(&codec),
+                    codec,
                     // Matroska donne 1 canal par défaut si l'élément manque.
                     channel_mask: mask_for(Some(ch.unwrap_or(1))),
                     sample_rate: out_sr.or(sr).map(|v| v.round() as u32).filter(|v| *v > 0),
                     bitrate_kbps: None,
                     language,
+                    bit_depth: depth.filter(|_| !lossy),
+                    ..Default::default()
                 },
                 default,
-            ));
+                number,
+                uid,
+            });
         }
         out
     }
@@ -258,6 +307,10 @@ mod mkv {
         let seg_start = seg.data_start;
         let seg_end = seg.size.map(|s| seg_start + s);
         let mut tracks_pos: Option<u64> = None;
+        let mut tags_pos: Option<u64> = None;
+        let mut tracks: Option<Vec<RawTrack>> = None;
+        let mut tags_buf: Option<Vec<u8>> = None;
+        let mut cluster_pos: Option<u64> = None;
         let mut pos = seg_start;
         for _ in 0..64 {
             if seg_end.is_some_and(|e| pos >= e) {
@@ -266,7 +319,8 @@ mod mkv {
             f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
             let Some(e) = header(f) else { break };
             match e.id {
-                TRACKS => return finish(parse_tracks(&read_elem(f, &e)?)),
+                TRACKS => tracks = Some(parse_tracks(&read_elem(f, &e)?)),
+                TAGS => tags_buf = read_elem(f, &e).ok(),
                 SEEK_HEAD => {
                     let buf = read_elem(f, &e)?;
                     for (sid, sd) in children(&buf) {
@@ -284,10 +338,15 @@ mod mkv {
                         }
                         if target == TRACKS as u64 {
                             tracks_pos = at.map(|p| seg_start + p);
+                        } else if target == TAGS as u64 {
+                            tags_pos = at.map(|p| seg_start + p);
                         }
                     }
                 }
-                CLUSTER => break,
+                CLUSTER => {
+                    cluster_pos = Some(e.data_start);
+                    break;
+                }
                 _ => {}
             }
             match e.size {
@@ -295,24 +354,163 @@ mod mkv {
                 None => break,
             }
         }
-        // Pistes placées après les données : on suit l'index (SeekHead).
-        let p = tracks_pos.ok_or("pistes introuvables dans l'en-tête")?;
-        f.seek(SeekFrom::Start(p)).map_err(|e| e.to_string())?;
-        let e = header(f).ok_or("pistes illisibles")?;
-        if e.id != TRACKS {
-            return Err("index Matroska incohérent".into());
+        // Éléments placés après les données : on suit l'index (SeekHead).
+        let mut tracks = match tracks {
+            Some(t) => t,
+            None => {
+                let p = tracks_pos.ok_or("pistes introuvables dans l'en-tête")?;
+                parse_tracks(&read_at(f, p, TRACKS)?)
+            }
+        };
+        if tags_buf.is_none() {
+            if let Some(p) = tags_pos {
+                tags_buf = read_at(f, p, TAGS).ok();
+            }
         }
-        finish(parse_tracks(&read_elem(f, &e)?))
+        if let Some(t) = &tags_buf {
+            apply_tags(&mut tracks, t);
+        }
+        if let Some(c) = cluster_pos {
+            let mut buf = vec![0u8; CLUSTER_PEEK];
+            if f.seek(SeekFrom::Start(c)).is_ok() {
+                let n = read_up_to(f, &mut buf);
+                buf.truncate(n);
+                apply_frames(&mut tracks, &buf);
+            }
+        }
+        finish(tracks)
     }
 
-    fn finish(mut tracks: Vec<(AudioStream, bool)>) -> Result<MediaAudio, String> {
+    fn read_at(f: &mut (impl Read + Seek), at: u64, want: u32) -> Result<Vec<u8>, String> {
+        f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        let e = header(f).ok_or("élément illisible")?;
+        if e.id != want {
+            return Err("index Matroska incohérent".into());
+        }
+        read_elem(f, &e)
+    }
+
+    fn read_up_to(f: &mut impl Read, buf: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => n += k,
+            }
+        }
+        n
+    }
+
+    /// Étiquettes de statistiques de mkvmerge : « BPS » = débit moyen (bit/s).
+    fn apply_tags(tracks: &mut [RawTrack], buf: &[u8]) {
+        for (id, tag) in children(buf) {
+            if id != TAG {
+                continue;
+            }
+            let mut uids = Vec::new();
+            let mut bps: Option<u64> = None;
+            for (cid, d) in children(tag) {
+                match cid {
+                    TARGETS => {
+                        for (tid, td) in children(d) {
+                            if tid == TAG_TRACK_UID {
+                                uids.push(uint(td));
+                            }
+                        }
+                    }
+                    SIMPLE_TAG => {
+                        let mut name = String::new();
+                        let mut value = String::new();
+                        for (sid, sd) in children(d) {
+                            match sid {
+                                TAG_NAME => name = string(sd),
+                                TAG_STRING => value = string(sd),
+                                _ => {}
+                            }
+                        }
+                        if name.eq_ignore_ascii_case("BPS")
+                            || name.to_uppercase().starts_with("BPS-")
+                        {
+                            bps = value.trim().parse().ok();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(b) = bps.filter(|b| *b > 0) {
+                for t in tracks.iter_mut().filter(|t| uids.contains(&t.uid)) {
+                    if t.stream.bitrate_kbps.is_none() {
+                        t.stream.bitrate_kbps = Some(((b as f64) / 1000.0).round() as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Première trame de chaque piste audio dans le début du premier cluster.
+    fn apply_frames(tracks: &mut [RawTrack], cluster: &[u8]) {
+        let mut seen: Vec<u64> = Vec::new();
+        let mut handle = |block: &[u8], tracks: &mut [RawTrack]| {
+            let mut c = std::io::Cursor::new(block);
+            let Some((num, _, _)) = vint(&mut c, false) else {
+                return;
+            };
+            if seen.contains(&num) {
+                return;
+            }
+            let hdr = c.position() as usize + 3;
+            let Some(payload) = block.get(hdr..) else {
+                return;
+            };
+            let Some(t) = tracks.iter_mut().find(|t| t.number == num) else {
+                return;
+            };
+            seen.push(num);
+            if let Some(info) = crate::bitstream::analyze(&t.stream.codec, payload) {
+                if let Some(c) = info.codec {
+                    // DTS « simple » dont la trame porte une extension : DTS-HD.
+                    if t.stream.codec == Codec::Dts && c == Codec::DtsHd {
+                        t.stream.codec = c;
+                    }
+                }
+                if info.mode.is_some() {
+                    t.stream.rate_mode = info.mode;
+                }
+                // Débit nominal de la trame (exact pour un flux constant),
+                // sinon on garde le débit moyen des statistiques.
+                let nominal = info.mode == Some(crate::model::RateMode::Cbr) && info.kbps.is_some();
+                if nominal || t.stream.bitrate_kbps.is_none() {
+                    t.stream.bitrate_kbps = info.kbps.or(t.stream.bitrate_kbps);
+                }
+            }
+        };
+        for (id, d) in children(cluster) {
+            match id {
+                SIMPLE_BLOCK => handle(d, tracks),
+                BLOCK_GROUP => {
+                    for (bid, bd) in children(d) {
+                        if bid == BLOCK {
+                            handle(bd, tracks);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(tracks: Vec<RawTrack>) -> Result<MediaAudio, String> {
         if tracks.is_empty() {
             return Err("aucune piste audio".into());
         }
+        let in_order: Vec<AudioStream> = tracks.iter().map(|t| t.stream.clone()).collect();
         // Piste par défaut en premier (tri stable).
-        tracks.sort_by_key(|(_, d)| !*d);
+        let mut sorted: Vec<(AudioStream, bool)> =
+            tracks.into_iter().map(|t| (t.stream, t.default)).collect();
+        sorted.sort_by_key(|(_, d)| !*d);
         Ok(MediaAudio {
-            tracks: tracks.into_iter().map(|(a, _)| a).collect(),
+            tracks: sorted.into_iter().map(|(a, _)| a).collect(),
+            in_order,
         })
     }
 }
@@ -462,6 +660,19 @@ mod mp4 {
             let rate = u32::from_be_bytes([entry[24], entry[25], entry[26], entry[27]]) >> 16;
             let ext = &entry[28..];
             let code = String::from_utf8_lossy(&fourcc).to_lowercase();
+            // Débit nominal donné par la configuration Dolby (dac3 / dec3).
+            let mut kbps: Option<u32> = None;
+            if code == "ac-3" {
+                kbps = child(ext, b"dac3").filter(|d| d.len() >= 3).and_then(|d| {
+                    let brc = (((d[1] & 3) << 3) | (d[2] >> 5)) as usize;
+                    crate::bitstream::AC3_KBPS.get(brc).copied()
+                });
+            } else if code == "ec-3" {
+                kbps = child(ext, b"dec3")
+                    .filter(|d| d.len() >= 2)
+                    .map(|d| ((d[0] as u32) << 5) | (d[1] as u32 >> 3))
+                    .filter(|k| *k > 0);
+            }
             let (codec, mask) = match code.as_str() {
                 "ac-3" => {
                     let m = child(ext, b"dac3").filter(|d| d.len() >= 2).map(|d| {
@@ -503,11 +714,13 @@ mod mp4 {
             };
             out.push(AudioStream {
                 name: format!("Piste {}", out.len() + 1),
+                rate_mode: crate::bitstream::mode_of(&codec),
                 codec,
                 channel_mask: mask.or_else(|| mask_for(Some(channelcount))),
                 sample_rate: (rate > 0).then_some(rate),
-                bitrate_kbps: None,
+                bitrate_kbps: kbps,
                 language: None,
+                ..Default::default()
             });
         }
         out
@@ -545,7 +758,10 @@ mod mp4 {
                 if tracks.is_empty() {
                     return Err("aucune piste audio".into());
                 }
-                return Ok(MediaAudio { tracks });
+                return Ok(MediaAudio {
+                    in_order: tracks.clone(),
+                    tracks,
+                });
             }
             pos += size;
         }
@@ -654,6 +870,75 @@ mod tests {
         let m = inspect_bytes(mkv(&[track("A_EAC3", 6, 48000.0, "fre", true)], true)).unwrap();
         assert_eq!(m.tracks[0].codec, Codec::Eac3);
         assert_eq!(m.tracks[0].channel_mask, Some(MASK_5_1));
+    }
+
+    #[test]
+    fn mkv_bitrate_from_frame_and_tags() {
+        // Piste 1 : E-AC3 5.1 avec une trame à 640 kb/s dans le premier cluster.
+        // Piste 2 : TrueHD, débit moyen 3 500 kb/s donné par l'étiquette BPS.
+        let t1 = el(
+            0xAE,
+            &[
+                u(0xD7, 1),
+                u(0x73C5, 11),
+                u(0x83, 2),
+                el(0x86, b"A_EAC3"),
+                el(
+                    0xE1,
+                    &[el(0xB5, &48000f64.to_be_bytes()), u(0x9F, 6)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let t2 = el(
+            0xAE,
+            &[
+                u(0xD7, 2),
+                u(0x73C5, 22),
+                u(0x83, 2),
+                el(0x86, b"A_TRUEHD"),
+                el(
+                    0xE1,
+                    &[el(0xB5, &48000f64.to_be_bytes()), u(0x9F, 8), u(0x6264, 24)].concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let tags = el(
+            0x1254C367,
+            &el(
+                0x7373,
+                &[
+                    el(0x63C0, &u(0x63C5, 22)),
+                    el(
+                        0x67C8,
+                        &[el(0x45A3, b"BPS"), el(0x4487, b"3500000")].concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        );
+        let mut frame = vec![0u8; 2560];
+        frame[0] = 0x0B;
+        frame[1] = 0x77;
+        frame[2] = (1279u16 >> 8) as u8;
+        frame[3] = 1279u16 as u8;
+        frame[4] = 0x30;
+        frame[5] = 16 << 3;
+        let block = [vec![0x81, 0, 0, 0x80], frame].concat();
+        let cluster = el(0x1F43B675, &[u(0xE7, 0), el(0xA3, &block)].concat());
+        let ebml = el(0x1A45DFA3, &el(0x4282, b"matroska"));
+        let body = [el(0x1654AE6B, &[t1, t2].concat()), tags, cluster].concat();
+        let m = inspect_bytes([ebml, el(0x18538067, &body)].concat()).unwrap();
+        let a = &m.in_order[0];
+        assert_eq!(a.codec, Codec::Eac3);
+        assert_eq!(a.bitrate_kbps, Some(640));
+        assert_eq!(a.rate_mode, Some(crate::model::RateMode::Cbr));
+        assert_eq!(a.bit_depth, None);
+        let b = &m.in_order[1];
+        assert_eq!(b.bitrate_kbps, Some(3500));
+        assert_eq!(b.rate_mode, Some(crate::model::RateMode::Vbr));
+        assert_eq!(b.bit_depth, Some(24));
     }
 
     #[test]

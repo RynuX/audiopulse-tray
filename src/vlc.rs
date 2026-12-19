@@ -116,8 +116,11 @@ pub fn parse_status(json: &str) -> Result<PlayerStatus, String> {
             let Some(obj) = fields.as_object() else {
                 continue;
             };
-            let values: Vec<&str> = obj.values().filter_map(Value::as_str).collect();
-            if let Some(stream) = parse_stream(name, &values) {
+            let fields: Vec<(&str, &str)> = obj
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.as_str(), v)))
+                .collect();
+            if let Some(stream) = parse_stream(name, &fields) {
                 audio.push(stream);
             }
         }
@@ -137,6 +140,7 @@ pub fn parse_status(json: &str) -> Result<PlayerStatus, String> {
         audio,
         track_note,
         active: None,
+        file: None,
     })
 }
 
@@ -145,8 +149,16 @@ fn trailing_number(s: &str) -> Option<u32> {
     digits.chars().rev().collect::<String>().parse().ok()
 }
 
-/// Reconnaît un flux audio à partir de ses seules valeurs.
-fn parse_stream(name: &str, values: &[&str]) -> Option<AudioStream> {
+/// Clé « décodée » (« Decoded format », « Format décodé », « Dekodiertes
+/// Format »…) : ce que le décodeur de VLC produit, pas la source.
+fn is_decoded_key(k: &str) -> bool {
+    let k = k.to_lowercase();
+    k.contains("decod") || k.contains("décod") || k.contains("dekod") || k.contains("descod")
+}
+
+/// Reconnaît un flux audio à partir de ses valeurs (les clés sont traduites ;
+/// on ne s'en sert que pour écarter les champs « décodés »).
+fn parse_stream(name: &str, fields: &[(&str, &str)]) -> Option<AudioStream> {
     let mut codec: Option<Codec> = None;
     let mut is_audio_type = false;
     let mut is_other_type = false;
@@ -154,10 +166,23 @@ fn parse_stream(name: &str, values: &[&str]) -> Option<AudioStream> {
     let mut channel_mask = None;
     let mut bitrate = None;
     let mut language = None;
+    let mut bit_depth = None;
+    let mut decoded_mask = None;
+    let mut decoded_rate = None;
 
-    for raw in values {
+    for (key, raw) in fields {
         let v = raw.trim();
         let lower = v.to_lowercase();
+        if is_decoded_key(key) {
+            // VLC 3 ajoute « Format décodé : Float 32 LE (f32l) », « Canaux
+            // décodés », « Fréquence décodée » : jamais le codec d'origine.
+            if let Some(m) = parse_vlc_channels(v) {
+                decoded_mask = Some(m);
+            } else if let Some(hz) = parse_hz(v) {
+                decoded_rate = Some(hz);
+            }
+            continue;
+        }
         // Champ « Type » : « Audio » dans presque toutes les langues.
         if lower == "audio" {
             is_audio_type = true;
@@ -173,7 +198,11 @@ fn parse_stream(name: &str, values: &[&str]) -> Option<AudioStream> {
         if let Some(fourcc) = fourcc_in(v) {
             let c = Codec::from_vlc_fourcc(&fourcc);
             if c.is_audio() {
-                codec = Some(c);
+                // Un format compressé l'emporte toujours sur du PCM.
+                let keep = matches!(&codec, Some(prev) if *prev != Codec::Pcm && c == Codec::Pcm);
+                if !keep {
+                    codec = Some(c);
+                }
             } else if codec.is_none() {
                 is_other_type = true;
             }
@@ -191,6 +220,15 @@ fn parse_stream(name: &str, values: &[&str]) -> Option<AudioStream> {
             channel_mask = Some(mask);
             continue;
         }
+        // « Bits par échantillon : 24 » (PCM, FLAC, TrueHD…).
+        if key.to_lowercase().contains("bit") {
+            if let Ok(b) = v.parse::<u32>() {
+                if (8..=64).contains(&b) {
+                    bit_depth = Some(b);
+                }
+                continue;
+            }
+        }
         if looks_like_language(v) && language.is_none() {
             language = Some(v.to_string());
         }
@@ -206,8 +244,12 @@ fn parse_stream(name: &str, values: &[&str]) -> Option<AudioStream> {
         codec: codec.unwrap_or(Codec::Unknown(String::new())),
         channel_mask,
         sample_rate,
-        bitrate_kbps: bitrate,
+        bitrate_kbps: bitrate.filter(|b| *b > 0),
         language,
+        bit_depth,
+        decoded_mask: decoded_mask.filter(|m| Some(*m) != channel_mask),
+        decoded_rate: decoded_rate.filter(|r| Some(*r) != sample_rate),
+        ..Default::default()
     })
 }
 
@@ -429,5 +471,20 @@ mod tests {
             matches!(r, Err(VlcError::NotListening) | Err(VlcError::Timeout)),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn decoded_format_is_not_the_codec() {
+        // VLC 3 en français, piste E-AC3 décodée en float par VLC (capture de Pierre).
+        let json = r#"{"state":"playing","information":{"category":{
+          "Flux 1":{"Type":"Audio","Codec":"Dolby Digital Plus (E-AC3) (eac3)",
+            "Langue":"Anglais","Canaux":"3F2R/LFE","Débit d'échantillonnage":"48000 Hz",
+            "Format décodé":"Float 32 LE (f32l)","Canaux décodés":"Stéréo"}}}}"#;
+        let s = parse_status(json).unwrap();
+        let a = &s.audio[0];
+        assert_eq!(a.codec, Codec::Eac3);
+        assert_eq!(a.channel_mask, Some(channels::MASK_5_1));
+        assert_eq!(a.decoded_mask, Some(channels::MASK_STEREO));
+        assert_eq!(a.sample_rate, Some(48000));
     }
 }

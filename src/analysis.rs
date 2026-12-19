@@ -45,6 +45,9 @@ struct Source<'a> {
     sample_rate: Option<u32>,
     bitrate: Option<u32>,
     language: Option<String>,
+    bit_depth: Option<u32>,
+    rate_mode: Option<RateMode>,
+    decoded_mask: Option<u32>,
 }
 
 pub fn khz(hz: u32) -> String {
@@ -132,6 +135,9 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             sample_rate: a.sample_rate,
             bitrate: a.bitrate_kbps,
             language: a.language.clone(),
+            bit_depth: a.bit_depth,
+            rate_mode: a.rate_mode,
+            decoded_mask: a.decoded_mask,
         })
     });
     let playing = source
@@ -265,6 +271,21 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             Some(m) => (Layout::from_mask(m).badge(), Layout::from_mask(m).top > 0),
             None => ("BS".into(), false),
         }
+    } else if source_mask.is_some() {
+        // Piste connue : les canaux de la source tels qu'ils arrivent en
+        // sortie (stable, même si le caisson se tait), plus un éventuel upmix.
+        let from_source = map
+            .iter()
+            .filter(|r| r.source.is_some())
+            .filter_map(|r| r.windows)
+            .fold(0u32, |m, b| m | b);
+        let m = if upmix.is_some() {
+            from_source | app_mask
+        } else {
+            from_source
+        };
+        let l = Layout::from_mask(if m != 0 { m } else { out_mask });
+        (l.badge(), l.top > 0)
     } else if focus_app.is_some() && app_mask != 0 {
         // Ce qui sort vraiment : les canaux que l'appli remplit, pas le
         // format du mixeur (YouTube en stéréo sur un mixeur 5.1 → « 2.0 »).
@@ -285,8 +306,14 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             if let Some(sr) = s.sample_rate {
                 line.push(khz(sr));
             }
-            if let Some(b) = s.bitrate {
-                line.push(format!("{b} kb/s"));
+            match (s.bitrate, s.rate_mode) {
+                (Some(b), Some(m)) => line.push(format!("{b} kb/s {}", m.label())),
+                (Some(b), None) => line.push(format!("{b} kb/s")),
+                (None, Some(m)) => line.push(m.label().to_string()),
+                (None, None) => {}
+            }
+            if let Some(d) = s.bit_depth {
+                line.push(format!("{d} bits"));
             }
             let mut sub = Vec::new();
             if let Some(l) = &s.language {
@@ -388,6 +415,22 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             }
             if let Some((from, to)) = &upmix {
                 arrow2.push((format!("Upmix {from} → {to}"), Tone::Info));
+            }
+            if let (Some(sm), Some(dm)) =
+                (source_mask, source.as_ref().and_then(|s| s.decoded_mask))
+            {
+                arrow2.push((
+                    format!(
+                        "{} mixe lui-même {} → {}",
+                        source
+                            .as_ref()
+                            .map(|s| s.status.player.as_str())
+                            .unwrap_or("Le lecteur"),
+                        Layout::from_mask(sm).label(),
+                        Layout::from_mask(dm).label()
+                    ),
+                    Tone::Warn,
+                ));
             }
             if let Some(sr) = source.as_ref().and_then(|s| s.sample_rate) {
                 if sr != mix.sample_rate {
@@ -622,6 +665,9 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                     if let Some(sr) = a.sample_rate {
                         d.push_str(&format!(" · {}", khz(sr)));
                     }
+                    if let Some(b) = a.bitrate_kbps {
+                        d.push_str(&format!(" · {b} kb/s"));
+                    }
                     TrackRow {
                         label,
                         detail: d,
@@ -828,6 +874,7 @@ mod tests {
             via: "HTTP".into(),
             track_note: None,
             active: None,
+            file: None,
             state: PlayState::Playing,
             title: Some("film.mkv".into()),
             audio: vec![AudioStream {
@@ -837,6 +884,7 @@ mod tests {
                 sample_rate: Some(sr),
                 bitrate_kbps: None,
                 language: Some("French".into()),
+                ..Default::default()
             }],
         })]
     }
@@ -1138,6 +1186,42 @@ mod tests {
         // Rien ne joue : format du mixeur.
         let s = run(&cfg, &[], &win(MASK_5_1, &[0.0; 6], &[]));
         assert_eq!(s.badge, "5.1");
+    }
+
+    #[test]
+    fn badge_follows_source_track_when_known() {
+        let cfg = Config::default();
+        // DD+ 5.1 : le caisson se tait, l'icône reste 5.1.
+        let w = with_channels(
+            win(
+                MASK_5_1,
+                &[0.5, 0.5, 0.5, 0.0, 0.5, 0.5],
+                &[("vlc.exe", 0.5)],
+            ),
+            "vlc.exe",
+            &[0.5, 0.5, 0.5, 0.0, 0.5, 0.5],
+        );
+        let mut v = vlc(Codec::Eac3, MASK_5_1, 48000);
+        if let PlayerProbe::Ok(st) = &mut v[0] {
+            st.audio[0].bitrate_kbps = Some(640);
+            st.audio[0].rate_mode = Some(RateMode::Cbr);
+        }
+        let s = run(&cfg, &v, &w);
+        assert_eq!(s.badge, "5.1");
+        assert_eq!(s.stages[0].title, "Dolby Digital Plus (E-AC3) 5.1");
+        assert_eq!(s.stages[0].line, "6 canaux · 48 kHz · 640 kb/s CBR");
+    }
+
+    #[test]
+    fn player_downmix_is_reported() {
+        let cfg = Config::default();
+        let mut v = vlc(Codec::Dts, MASK_7_1, 48000);
+        if let PlayerProbe::Ok(st) = &mut v[0] {
+            st.audio[0].decoded_mask = Some(MASK_STEREO);
+        }
+        let s = run(&cfg, &v, &win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]));
+        let a = &s.stages[1].arrow.as_ref().unwrap().0;
+        assert!(a.contains("VLC mixe lui-même 7.1 → 2.0"), "{a}");
     }
 
     #[test]

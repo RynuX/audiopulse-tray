@@ -7,6 +7,7 @@
 
 mod activity;
 mod analysis;
+mod bitstream;
 mod channels;
 mod config;
 mod history;
