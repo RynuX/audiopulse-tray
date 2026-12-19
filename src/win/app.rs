@@ -946,6 +946,7 @@ fn collector(
                         device_name: w.device_name.clone(),
                         device_id: w.device_id.clone(),
                         mix: w.mix.clone(),
+                        device_format: w.device_format.clone(),
                         peaks,
                         recent,
                         apps,

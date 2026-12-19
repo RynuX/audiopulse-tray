@@ -454,7 +454,16 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 arrow2.push((format!("Upmix {from} → {to}"), Tone::Info));
             }
             if arrow2.is_empty() {
-                arrow2.push(("Décodé en PCM, canaux inchangés".into(), Tone::Ok));
+                // 16 ou 24 bits entiers tiennent exactement dans un flottant
+                // 32 bits (24 bits de mantisse) : pas de perte.
+                let text = match (source.as_ref().and_then(|s| s.bit_depth), mix.float) {
+                    (Some(b), true) if b <= 24 => format!(
+                        "Décodé en PCM {b} bits → flottant {} bits, sans perte, canaux inchangés",
+                        mix.bits
+                    ),
+                    _ => "Décodé en PCM, canaux inchangés".to_string(),
+                };
+                arrow2.push((text, Tone::Ok));
             }
         }
     }
@@ -507,10 +516,45 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         });
     }
 
+    // Après le mixeur, Windows convertit vers le format du périphérique
+    // (Paramètres son > Format par défaut).
+    let dev = win.device_format.as_ref();
+    let conversion = dev.and_then(|d| {
+        if d.bits == mix.bits && d.float == mix.float && d.sample_rate == mix.sample_rate {
+            return None;
+        }
+        let mut t = format!(
+            "{} {} bits → {} {} bits",
+            if mix.float { "Flottant" } else { "Entier" },
+            mix.bits,
+            if d.float { "flottant" } else { "entier" },
+            d.bits
+        );
+        if d.sample_rate != mix.sample_rate {
+            t.push_str(&format!(
+                " · {} → {}",
+                khz(mix.sample_rate),
+                khz(d.sample_rate)
+            ));
+        }
+        let src_bits = source.as_ref().and_then(|s| s.bit_depth);
+        if !d.float {
+            match src_bits {
+                Some(b) if b <= d.bits as u32 => {
+                    t.push_str(&format!(", sans perte pour une source {b} bits"))
+                }
+                Some(b) => t.push_str(&format!(", source {b} bits arrondie")),
+                None => {}
+            }
+        }
+        Some(t)
+    });
     let arrow3 = if bitstream {
         Some(("Décodé par l'ampli".to_string(), Tone::Bitstream))
     } else if !void.is_empty() {
         Some((format!("{} canaux sans enceinte", void.len()), Tone::Bad))
+    } else if let Some(c) = conversion {
+        Some((c, Tone::Ok))
     } else {
         Some(("Envoyé tel quel".to_string(), Tone::Ok))
     };
@@ -526,7 +570,14 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             Some(d) => format!("Installation déclarée : {}", d.label()),
             None => "Installation non déclarée (speakers = \"auto\")".into(),
         },
-        sub: String::new(),
+        sub: match dev {
+            Some(d) if !bitstream => format!(
+                "Format envoyé au pilote : {} · {}",
+                d.describe(),
+                khz(d.sample_rate)
+            ),
+            _ => String::new(),
+        },
         arrow: arrow3,
     });
 
@@ -886,6 +937,7 @@ mod tests {
                 bits: 32,
                 float: true,
             }),
+            device_format: None,
             peaks: peaks.to_vec(),
             recent: Vec::new(),
             apps: apps
@@ -923,6 +975,36 @@ mod tests {
                 ..Default::default()
             }],
         })]
+    }
+
+    #[test]
+    fn device_format_ends_the_story() {
+        let cfg = Config::default();
+        let mut v = vlc(Codec::DtsHdMa, MASK_5_1, 48000);
+        if let PlayerProbe::Ok(st) = &mut v[0] {
+            st.audio[0].bit_depth = Some(16);
+        }
+        let mut w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]);
+        w.device_format = Some(SampleFormat {
+            channel_mask: MASK_5_1,
+            channels: 6,
+            sample_rate: 48000,
+            bits: 24,
+            float: false,
+        });
+        let s = run(&cfg, &v, &w);
+        assert_eq!(
+            s.stages[1].arrow.as_ref().unwrap().0,
+            "Décodé en PCM 16 bits → flottant 32 bits, sans perte, canaux inchangés"
+        );
+        assert_eq!(
+            s.stages[2].arrow.as_ref().unwrap().0,
+            "Flottant 32 bits → entier 24 bits, sans perte pour une source 16 bits"
+        );
+        assert_eq!(
+            s.stages[2].sub,
+            "Format envoyé au pilote : PCM entier 24 bits · 48 kHz"
+        );
     }
 
     fn run(cfg: &Config, v: &[PlayerProbe], w: &WindowsAudio) -> Snapshot {
