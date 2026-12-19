@@ -235,6 +235,7 @@ impl Wasapi {
                     pid: s.pid,
                     peak: s.peak,
                     channels: s.chan.clone(),
+                    recent: Vec::new(),
                 }),
             }
             s.peak = 0.0;

@@ -46,7 +46,8 @@ sinon l'appli la plus forte) :
 
 ### L'icône
 
-Le chiffre dit le format de sortie (`2.0`, `5.1`, `7.1`). Deux points en haut = canaux de hauteur (7.1.2…).
+Le chiffre dit ce qui sort vraiment : les canaux que l'appli suivie a remplis ces 20 dernières secondes
+(YouTube en stéréo sur un mixeur 5.1 affiche `2.0`). Quand rien ne joue, c'est le format du mixeur Windows. Deux points en haut = canaux de hauteur (7.1.2…).
 La couleur ne sert qu'aux situations à signaler, toujours avec un symbole :
 
 | Tuile | Situation |

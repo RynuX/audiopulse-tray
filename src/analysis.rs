@@ -88,9 +88,14 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     // Masque des canaux qui portent du son.
     let mut active_mask = 0u32;
     let mut meters = Vec::new();
+    let global_recent = (win.recent.len() == out_pos.len()).then_some(win.recent.as_slice());
     for (i, bit) in out_pos.iter().enumerate() {
         let level = win.peaks.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        if level > ACTIVE_THRESHOLD {
+        let on = match global_recent {
+            Some(r) => r[i],
+            None => level > ACTIVE_THRESHOLD,
+        };
+        if on {
             active_mask |= bit;
         }
         meters.push(Meter {
@@ -160,13 +165,23 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     let focus_levels: Option<&[f32]> = focus_app
         .filter(|a| a.channels.len() == out_pos.len())
         .map(|a| a.channels.as_slice());
-    let app_mask = match focus_levels {
-        Some(l) => out_pos
+    // Canaux utilisés par cette appli sur les dernières secondes (un caisson
+    // muet pendant un dialogue reste compté), sinon ses niveaux du moment.
+    let focus_recent: Option<&[bool]> = focus_app
+        .filter(|a| a.recent.len() == out_pos.len())
+        .map(|a| a.recent.as_slice());
+    let app_mask = match (focus_recent, focus_levels) {
+        (Some(r), _) => out_pos
+            .iter()
+            .zip(r)
+            .filter(|(_, on)| **on)
+            .fold(0u32, |m, (b, _)| m | b),
+        (None, Some(l)) => out_pos
             .iter()
             .zip(l)
             .filter(|(_, v)| **v > ACTIVE_THRESHOLD)
             .fold(0u32, |m, (b, _)| m | b),
-        None => active_mask,
+        (None, None) => active_mask,
     };
 
     let bitstream = playing
@@ -250,6 +265,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             Some(m) => (Layout::from_mask(m).badge(), Layout::from_mask(m).top > 0),
             None => ("BS".into(), false),
         }
+    } else if focus_app.is_some() && app_mask != 0 {
+        // Ce qui sort vraiment : les canaux que l'appli remplit, pas le
+        // format du mixeur (YouTube en stéréo sur un mixeur 5.1 → « 2.0 »).
+        let l = Layout::from_mask(app_mask);
+        (l.badge(), l.top > 0)
     } else {
         (out_layout.badge(), out_layout.top > 0)
     };
@@ -515,6 +535,9 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         }
         (None, Some((player, message, _))) => format!("{player} : {message}"),
         (None, None) => match loudest.filter(|a| a.peak > ACTIVE_THRESHOLD) {
+            Some(a) if app_mask != 0 && (focus_recent.is_some() || focus_levels.is_some()) => {
+                format!("{} ▶ {}", a.name, Layout::from_mask(app_mask).label())
+            }
             Some(a) => format!("{} ▶ son actif", a.name),
             None if silence => "Silence".to_string(),
             None => "Aucune appli n'émet de son".to_string(),
@@ -633,7 +656,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 }),
                 (route, Some(w), _) => {
                     let level = level_of(w);
-                    let on = level > ACTIVE_THRESHOLD;
+                    let on = if focus_recent.is_some() || focus_levels.is_some() {
+                        app_mask & w != 0
+                    } else {
+                        level > ACTIVE_THRESHOLD
+                    };
                     let kind = if !on {
                         TileKind::Off
                     } else if *route == Route::Void {
@@ -778,6 +805,7 @@ mod tests {
                 float: true,
             }),
             peaks: peaks.to_vec(),
+            recent: Vec::new(),
             apps: apps
                 .iter()
                 .enumerate()
@@ -786,6 +814,7 @@ mod tests {
                     pid: i as u32,
                     peak: *p,
                     channels: Vec::new(),
+                    recent: Vec::new(),
                 })
                 .collect(),
             error: None,
@@ -1078,6 +1107,37 @@ mod tests {
         assert_eq!(s.tracks[0].label, "Piste 1 · French");
         // La piste jouée (7.1) pilote l'analyse : fusion vers le 5.1.
         assert_eq!(s.situation, Situation::Merged);
+    }
+
+    #[test]
+    fn badge_follows_used_channels_not_mixer() {
+        let cfg = Config::default();
+        // YouTube en stéréo sur un mixeur 5.1 : l'icône dit 2.0.
+        let w = with_channels(
+            win(
+                MASK_5_1,
+                &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+                &[("firefox.exe", 0.5)],
+            ),
+            "firefox.exe",
+            &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+        );
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.badge, "2.0");
+        assert!(s.tooltip.starts_with("firefox.exe ▶ 2.0"), "{}", s.tooltip);
+        // Film 5.1, caisson muet en ce moment mais actif il y a peu : 5.1.
+        let mut w = with_channels(
+            win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]),
+            "vlc.exe",
+            &[0.5, 0.5, 0.5, 0.0, 0.5, 0.5],
+        );
+        w.apps[0].recent = vec![true; 6];
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.badge, "5.1");
+        assert_eq!(s.stages[0].line, "Remplit 6 canaux : 5.1");
+        // Rien ne joue : format du mixeur.
+        let s = run(&cfg, &[], &win(MASK_5_1, &[0.0; 6], &[]));
+        assert_eq!(s.badge, "5.1");
     }
 
     #[test]
