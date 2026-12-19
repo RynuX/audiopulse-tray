@@ -96,8 +96,10 @@ renseigné, et elle ne dit pas quelle piste est active.
   active : c'est la piste « par défaut » du fichier qui est affichée.
 - Les canaux mesurés pour une appli sont ceux du mixeur Windows : un 7.1 lu sur un mixeur 5.1 apparaît
   en 5.1 (c'est la fusion qu'on veut voir), mais le nombre de canaux de la source vient du lecteur.
-- Dans un MKV, DTS-HD MA et TrueHD Atmos ne se distinguent pas toujours de leur cœur (DTS, TrueHD)
-  sans décoder le flux : le nom affiché peut être le plus générique des deux.
+- Détails de piste (débit, CBR/VBR, résolution) : lus dans le fichier comme le fait MediaInfo
+  (en-têtes MKV/MP4, statistiques de mkvmerge, première trame AC3/E-AC3/DTS/TrueHD). Un format avec
+  perte (Dolby Digital, DD+, DTS, AAC) n'a pas de résolution en bits : rien n'est affiché.
+- Atmos (DD+ JOC, TrueHD Atmos) et DTS:X ne sont pas encore détectés.
 - Le bitstream est **déduit** (format Dolby/DTS en lecture et aucun son dans le mixeur), pas mesuré.
 - Un upmix fait par l'ampli (Dolby Surround, Neural:X) est invisible depuis Windows.
 - Les barres « Niveau par canal » sont celles de la sortie, toutes applis confondues ; le plan, lui,

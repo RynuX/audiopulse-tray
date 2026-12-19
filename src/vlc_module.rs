@@ -88,6 +88,7 @@ pub fn parse_now(json: &str) -> Result<PlayerStatus, String> {
                 .collect()
         })
         .unwrap_or_default();
+    st.file = v.get("uri").and_then(Value::as_str).and_then(uri_to_path);
     let total = st.audio.len();
     // Noms donnés par VLC (« Surround 7.1 - [Anglais] ») quand ils
     // correspondent un pour un aux pistes lues dans les infos du média.
@@ -119,6 +120,85 @@ pub fn parse_now(json: &str) -> Result<PlayerStatus, String> {
         ));
     }
     Ok(st)
+}
+
+/// « file:///C:/Films/Le%20film.mkv » → « C:/Films/Le film.mkv » ;
+/// « file://nas/films/x.mkv » → « \\nas/films/x.mkv ». Autres schémas : `None`.
+pub fn uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let raw = match rest.strip_prefix('/') {
+        Some(local) => local.to_string(),
+        None => format!("\\\\{rest}"),
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().filter(|p| !p.is_empty())
+}
+
+/// Complète les pistes données par VLC avec celles lues dans le fichier
+/// (débit, mode, résolution, DTS-HD) : même ordre que le fichier.
+pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
+    let mut used = vec![false; file.in_order.len()];
+    let same_order = file.in_order.len() == st.audio.len();
+    for (i, a) in st.audio.iter_mut().enumerate() {
+        let j = if same_order {
+            Some(i)
+        } else {
+            file.in_order.iter().enumerate().position(|(k, f)| {
+                !used[k]
+                    && family(&f.codec) == family(&a.codec)
+                    && f.channel_mask.map(u32::count_ones) == a.channel_mask.map(u32::count_ones)
+            })
+        };
+        let Some(j) = j else { continue };
+        used[j] = true;
+        let f = &file.in_order[j];
+        if family(&f.codec) != family(&a.codec) {
+            continue;
+        }
+        if a.codec == crate::model::Codec::Dts && f.codec == crate::model::Codec::DtsHd {
+            a.codec = f.codec.clone();
+        }
+        // Le fichier donne le débit nominal (CBR) ou moyen : plus fiable que
+        // le débit de VLC, souvent absent pour un MKV.
+        if f.bitrate_kbps.is_some() {
+            a.bitrate_kbps = f.bitrate_kbps;
+        }
+        a.rate_mode = f.rate_mode.or(a.rate_mode);
+        if a.bit_depth.is_none() {
+            a.bit_depth = f.bit_depth;
+        }
+    }
+    st.via = "module VLC + fichier".into();
+}
+
+fn family(c: &crate::model::Codec) -> u8 {
+    use crate::model::Codec::*;
+    match c {
+        Ac3 | Eac3 => 1,
+        Dts | DtsHd => 2,
+        TrueHd => 3,
+        Aac => 4,
+        Flac => 5,
+        Pcm => 6,
+        Opus => 7,
+        Vorbis => 8,
+        Mp3 => 9,
+        Alac => 10,
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -347,6 +427,52 @@ mod tests {
         // « starting » : VLC vient de lancer le module, rien ne joue encore.
         let s = parse_now(r#"{"state":"starting"}"#).unwrap();
         assert_eq!(s.state, PlayState::Stopped);
+    }
+
+    #[test]
+    fn uri_paths() {
+        assert_eq!(
+            uri_to_path("file:///C:/Films/Le%20film%C3%A9.mkv").as_deref(),
+            Some("C:/Films/Le filmé.mkv")
+        );
+        assert_eq!(
+            uri_to_path("file://nas/films/x.mkv").as_deref(),
+            Some("\\\\nas/films/x.mkv")
+        );
+        assert_eq!(uri_to_path("https://youtube.com/x"), None);
+    }
+
+    #[test]
+    fn enrich_from_file() {
+        let mut s = parse_now(NOW).unwrap();
+        let file = crate::media::MediaAudio {
+            tracks: Vec::new(),
+            in_order: vec![
+                crate::model::AudioStream {
+                    codec: Codec::Ac3,
+                    bitrate_kbps: Some(192),
+                    ..Default::default()
+                },
+                crate::model::AudioStream {
+                    codec: Codec::DtsHd,
+                    rate_mode: Some(crate::model::RateMode::Vbr),
+                    bit_depth: Some(24),
+                    bitrate_kbps: Some(4200),
+                    ..Default::default()
+                },
+                crate::model::AudioStream {
+                    codec: Codec::Ac3,
+                    bitrate_kbps: Some(448),
+                    ..Default::default()
+                },
+            ],
+        };
+        enrich(&mut s, &file);
+        let a = s.main_audio().unwrap();
+        assert_eq!(a.codec, Codec::DtsHd);
+        assert_eq!(a.bit_depth, Some(24));
+        assert_eq!(a.bitrate_kbps, Some(4200));
+        assert_eq!(s.audio[0].bitrate_kbps, Some(192));
     }
 
     #[test]

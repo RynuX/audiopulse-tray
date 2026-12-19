@@ -863,6 +863,10 @@ fn collector(
     let mut next_full = Instant::now();
     let mut last_sound = Instant::now();
     let mut media_cache: MediaCache = None;
+    let mut vlc_cache: MediaCache = None;
+    // Fichier en lecture par lecteur : un changement remet à zéro la mémoire
+    // des canaux de ce lecteur.
+    let mut last_titles: Vec<(String, Option<String>)> = Vec::new();
     let mut tracker = Tracker::default();
     let mut memory = crate::activity::Memory::default();
     let mut notify_id: u64 = 0;
@@ -938,7 +942,21 @@ fn collector(
                 last_sound = Instant::now();
             }
 
-            let players = probe_players(&cfg, &mut media_cache);
+            let players = probe_players(&cfg, &mut media_cache, &mut vlc_cache);
+            for p in &players {
+                if let PlayerProbe::Ok(st) = p {
+                    let key = st.exe_prefix.clone();
+                    let title = st.file.clone().or_else(|| st.title.clone());
+                    match last_titles.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, t)) if *t != title => {
+                            *t = title;
+                            memory.forget_prefix(&key);
+                        }
+                        Some(_) => {}
+                        None => last_titles.push((key, title)),
+                    }
+                }
+            }
             let mut snap = analysis::analyze(&Inputs {
                 cfg: &cfg,
                 players: &players,
@@ -991,7 +1009,11 @@ fn collector(
 type MediaCache = Option<(String, Result<media::MediaAudio, String>)>;
 
 /// Interroge les lecteurs lancés, dans l'ordre de priorité.
-fn probe_players(cfg: &Config, cache: &mut MediaCache) -> Vec<PlayerProbe> {
+fn probe_players(
+    cfg: &Config,
+    cache: &mut MediaCache,
+    vlc_cache: &mut MediaCache,
+) -> Vec<PlayerProbe> {
     if cfg.ui.source_priority == SourcePriority::Windows {
         return Vec::new();
     }
@@ -999,7 +1021,7 @@ fn probe_players(cfg: &Config, cache: &mut MediaCache) -> Vec<PlayerProbe> {
     let mut mpc_probe = None;
     // Pas de requête HTTP si le lecteur ne tourne pas : rien à payer au repos.
     if cfg.vlc.enabled && process::is_running("vlc") {
-        vlc_probe = Some(probe_vlc(cfg));
+        vlc_probe = Some(probe_vlc(cfg, vlc_cache));
     }
     if cfg.mpc.enabled {
         if let Some(exe) = process::running_name(&["mpc-hc", "mpc-be"]) {
@@ -1016,9 +1038,21 @@ fn probe_players(cfg: &Config, cache: &mut MediaCache) -> Vec<PlayerProbe> {
 
 /// VLC : module (fichier local) d'abord, interface web seulement si un mot
 /// de passe est configuré, sinon un simple conseil.
-fn probe_vlc(cfg: &Config) -> PlayerProbe {
+fn probe_vlc(cfg: &Config, cache: &mut MediaCache) -> PlayerProbe {
     match vlc_module::read_now() {
-        Some(Ok(s)) => return PlayerProbe::Ok(s),
+        Some(Ok(mut s)) => {
+            // Détails façon MediaInfo : débit, CBR/VBR, résolution, lus une
+            // fois par fichier dans ses en-têtes et sa première trame.
+            if let (Some(path), true) = (s.file.clone(), cfg.mpc.read_files) {
+                if cache.as_ref().map(|c| &c.0) != Some(&path) {
+                    *cache = Some((path.clone(), media::inspect(std::path::Path::new(&path))));
+                }
+                if let Some((_, Ok(m))) = cache.as_ref() {
+                    vlc_module::enrich(&mut s, m);
+                }
+            }
+            return PlayerProbe::Ok(s);
+        }
         Some(Err(e)) => {
             return PlayerProbe::Err {
                 player: "VLC".into(),
@@ -1075,6 +1109,7 @@ fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {
         audio: Vec::new(),
         track_note: None,
         active: None,
+        file: None,
     };
     if vars.state == PlayState::Stopped {
         return PlayerProbe::Ok(status);

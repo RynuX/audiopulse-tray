@@ -1,17 +1,26 @@
-//! Mémoire courte de l'activité par canal : un canal compte comme « utilisé »
-//! s'il a porté du son dans les dernières secondes. Sans elle, un caisson de
-//! basses muet pendant un dialogue ferait passer un 5.1 pour du 5.0.
+//! Mémoire de l'activité par canal : un canal compte comme « utilisé » dès
+//! qu'il a porté du son, tant que l'appli joue sans interruption. Sans elle,
+//! un caisson de basses muet pendant un dialogue ferait passer un 5.1 pour
+//! du 5.0. Elle repart de zéro après un silence de l'appli (pause, fin de
+//! vidéo) ou quand le lecteur change de fichier.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Durée pendant laquelle un canal reste « utilisé » après son dernier son.
-pub const WINDOW: Duration = Duration::from_secs(20);
+/// Silence de l'appli au-delà duquel on oublie les canaux vus.
+pub const RESET_AFTER: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+struct Slot {
+    seen: Vec<bool>,
+    /// Dernier instant où au moins un canal portait du son.
+    last_sound: Option<Instant>,
+}
 
 #[derive(Default)]
 pub struct Memory {
-    /// Dernier instant actif de chaque canal, par appli ("" = toute la sortie).
-    last: HashMap<String, Vec<Option<Instant>>>,
+    /// Par appli ("" = toute la sortie).
+    slots: HashMap<String, Slot>,
 }
 
 impl Memory {
@@ -24,25 +33,43 @@ impl Memory {
         threshold: f32,
         now: Instant,
     ) -> Vec<bool> {
-        let slot = self.last.entry(key.to_string()).or_default();
-        if slot.len() != levels.len() {
+        let slot = self.slots.entry(key.to_string()).or_default();
+        if slot.seen.len() != levels.len() {
             // Le format du mixeur a changé : on repart de zéro.
-            *slot = vec![None; levels.len()];
+            *slot = Slot {
+                seen: vec![false; levels.len()],
+                last_sound: None,
+            };
         }
-        for (s, l) in slot.iter_mut().zip(levels) {
+        let sounding = levels.iter().any(|l| *l > threshold);
+        if sounding {
+            if slot
+                .last_sound
+                .is_some_and(|t| now.duration_since(t) > RESET_AFTER)
+            {
+                slot.seen.fill(false);
+            }
+            slot.last_sound = Some(now);
+        }
+        for (s, l) in slot.seen.iter_mut().zip(levels) {
             if *l > threshold {
-                *s = Some(now);
+                *s = true;
             }
         }
-        slot.iter()
-            .map(|s| s.is_some_and(|t| now.duration_since(t) <= WINDOW))
-            .collect()
+        slot.seen.clone()
     }
 
     /// Oublie les applis qui n'ont plus de session.
     pub fn retain(&mut self, keep: &[&str]) {
-        self.last
+        self.slots
             .retain(|k, _| k.is_empty() || keep.iter().any(|n| n == k));
+    }
+
+    /// Oublie un lecteur (nouveau fichier) : toutes ses sessions « vlc*.exe ».
+    pub fn forget_prefix(&mut self, prefix: &str) {
+        let p = prefix.to_lowercase();
+        self.slots
+            .retain(|k, _| k.is_empty() || !k.to_lowercase().starts_with(&p));
     }
 }
 
@@ -50,36 +77,54 @@ impl Memory {
 mod tests {
     use super::*;
 
+    const T: f32 = 0.001;
+
     #[test]
-    fn quiet_lfe_still_counts_within_window() {
+    fn quiet_lfe_stays_counted_while_playing() {
         let mut m = Memory::default();
         let t0 = Instant::now();
-        let r = m.observe("vlc.exe", &[0.5, 0.5, 0.5, 0.4, 0.5, 0.5], 0.001, t0);
+        let r = m.observe("vlc.exe", &[0.5, 0.5, 0.5, 0.4, 0.5, 0.5], T, t0);
         assert_eq!(r, vec![true; 6]);
-        // Dialogue : le caisson se tait 10 s, il reste compté.
+        // Dialogue de 2 minutes : le caisson se tait, il reste compté.
+        let mut t = t0;
+        for _ in 0..80 {
+            t += Duration::from_millis(1500);
+            let r = m.observe("vlc.exe", &[0.5, 0.5, 0.5, 0.0, 0.5, 0.5], T, t);
+            assert!(r[3]);
+        }
+    }
+
+    #[test]
+    fn silence_or_new_file_resets() {
+        let mut m = Memory::default();
+        let t0 = Instant::now();
+        m.observe("vlc.exe", &[0.5; 6], T, t0);
+        // Pause de 10 s, puis une vidéo stéréo.
+        m.observe("vlc.exe", &[0.0; 6], T, t0 + Duration::from_secs(5));
         let r = m.observe(
             "vlc.exe",
-            &[0.5, 0.5, 0.5, 0.0, 0.5, 0.5],
-            0.001,
-            t0 + Duration::from_secs(10),
+            &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+            T,
+            t0 + Duration::from_secs(15),
         );
-        assert!(r[3]);
-        // Au-delà de la fenêtre, il ne l'est plus.
+        assert_eq!(r, vec![true, true, false, false, false, false]);
+        m.observe("vlc.exe", &[0.5; 6], T, t0 + Duration::from_secs(16));
+        m.forget_prefix("vlc");
         let r = m.observe(
             "vlc.exe",
-            &[0.5, 0.5, 0.5, 0.0, 0.5, 0.5],
-            0.001,
-            t0 + Duration::from_secs(25),
+            &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+            T,
+            t0 + Duration::from_secs(17),
         );
-        assert!(!r[3]);
+        assert_eq!(r.iter().filter(|x| **x).count(), 2);
     }
 
     #[test]
     fn format_change_resets() {
         let mut m = Memory::default();
         let t0 = Instant::now();
-        m.observe("x", &[0.5; 6], 0.001, t0);
-        let r = m.observe("x", &[0.5, 0.0], 0.001, t0);
+        m.observe("x", &[0.5; 6], T, t0);
+        let r = m.observe("x", &[0.5, 0.0], T, t0);
         assert_eq!(r, vec![true, false]);
     }
 }

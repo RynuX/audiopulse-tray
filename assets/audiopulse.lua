@@ -79,6 +79,7 @@ local function snapshot()
         local info = item:info() or {}
         local meta = item:metas() or {}
         info["meta"] = { title = meta["title"], filename = meta["filename"] }
+        out[#out + 1] = '"uri":' .. str(item:uri() or "")
         out[#out + 1] = '"information":{"category":' .. obj(info) .. "}"
     end
     return "{" .. table.concat(out, ",") .. "}"
