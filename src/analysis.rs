@@ -1824,7 +1824,9 @@ mod tests {
         let s = run(&cfg, &vlc(Codec::Eac3, MASK_5_1, 48000), &w);
         let st = &s.stages[2];
         assert_eq!(st.labels.len(), 2, "{:?}", st.labels);
-        assert!(st.labels[0].0.starts_with("Flottant 32 bits → entier 24 bits"));
+        assert!(st.labels[0]
+            .0
+            .starts_with("Flottant 32 bits → entier 24 bits"));
         assert_eq!(st.labels[1].0, "48 kHz → 44,1 kHz");
         assert_eq!(st.via, "HDMI");
         assert_eq!(st.icon, StageIcon::Port(Port::Hdmi));
