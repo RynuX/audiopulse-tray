@@ -7,7 +7,7 @@
 
 use super::loopback::Loopback;
 use super::process;
-use crate::model::{AppActivity, SampleFormat, Spatial, SpatialRender};
+use crate::model::{AppActivity, Port, SampleFormat, Spatial, SpatialRender};
 use crate::surround::SurroundReport;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, HSTRING};
@@ -53,6 +53,8 @@ pub struct Wasapi {
     pub device_format: Option<SampleFormat>,
     /// Type de sortie déclaré par le pilote (EndpointFormFactor).
     pub output_kind: Option<String>,
+    /// Prise de la sortie (HDMI, USB, S/PDIF…).
+    pub port: Option<Port>,
     meter: Option<IAudioMeterInformation>,
     /// Pic max par canal depuis le dernier `take_peaks`.
     peak_acc: Vec<f32>,
@@ -76,6 +78,7 @@ impl Wasapi {
             mix: None,
             device_format: None,
             output_kind: None,
+            port: None,
             meter: None,
             peak_acc: Vec::new(),
             sessions: Vec::new(),
@@ -129,6 +132,7 @@ impl Wasapi {
             }
             self.device_format = read_device_format(&dev);
             self.output_kind = form_factor(&dev);
+            self.port = port(&dev);
             return;
         }
 
@@ -141,6 +145,7 @@ impl Wasapi {
         self.mix = read_mix_format(&dev);
         self.device_format = read_device_format(&dev);
         self.output_kind = form_factor(&dev);
+        self.port = port(&dev);
         if self.mix.is_none() {
             self.error = Some("Format du mixeur illisible".into());
         }
@@ -436,6 +441,55 @@ fn form_factor(dev: &IMMDevice) -> Option<String> {
         let v = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
         let _ = PropVariantClear(&mut pv);
         form_factor_label(v?).map(str::to_string)
+    }
+}
+
+/// Texte d'une propriété VT_LPWSTR du magasin du périphérique.
+fn prop_string(dev: &IMMDevice, key: &windows::Win32::Foundation::PROPERTYKEY) -> Option<String> {
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    unsafe {
+        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+        let mut pv = store.GetValue(key).ok()?;
+        let inner = &pv.Anonymous.Anonymous;
+        let s = (inner.vt == VT_LPWSTR)
+            .then(|| inner.Anonymous.pwszVal.to_string().ok())
+            .flatten();
+        let _ = PropVariantClear(&mut pv);
+        s
+    }
+}
+
+/// Prise de la sortie : le bus (USB, Bluetooth) d'après l'énumérateur du
+/// pilote, sinon le type de prise publié par le pilote (JackSubType).
+fn port(dev: &IMMDevice) -> Option<Port> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_EnumeratorName;
+    use windows::Win32::Media::Audio::PKEY_AudioEndpoint_JackSubType;
+    use windows::Win32::Media::KernelStreaming::{
+        KSNODETYPE_DISPLAYPORT_INTERFACE, KSNODETYPE_HDMI_INTERFACE, KSNODETYPE_HEADPHONES,
+        KSNODETYPE_LINE_CONNECTOR, KSNODETYPE_SPDIF_INTERFACE,
+    };
+    let bus = prop_string(dev, &PKEY_Device_EnumeratorName)
+        .unwrap_or_default()
+        .to_uppercase();
+    if bus == "USB" {
+        return Some(Port::Usb);
+    }
+    if bus.starts_with("BTH") {
+        return Some(Port::Bluetooth);
+    }
+    let jack = prop_string(dev, &PKEY_AudioEndpoint_JackSubType)?;
+    let g = windows::core::GUID::try_from(jack.trim_matches(['{', '}'])).ok()?;
+    if g == KSNODETYPE_HDMI_INTERFACE {
+        Some(Port::Hdmi)
+    } else if g == KSNODETYPE_DISPLAYPORT_INTERFACE {
+        Some(Port::Dp)
+    } else if g == KSNODETYPE_SPDIF_INTERFACE {
+        Some(Port::Spdif)
+    } else if g == KSNODETYPE_HEADPHONES || g == KSNODETYPE_LINE_CONNECTOR {
+        Some(Port::Jack)
+    } else {
+        None
     }
 }
 

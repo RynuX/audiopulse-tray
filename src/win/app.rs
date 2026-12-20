@@ -955,6 +955,7 @@ fn collector(
                         mix: w.mix.clone(),
                         device_format: w.device_format.clone(),
                         output_kind: w.output_kind.clone(),
+                        port: w.port,
                         peaks,
                         recent,
                         apps,
