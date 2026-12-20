@@ -4,7 +4,9 @@ Petit moniteur audio pour la zone de notification de Windows 10/11, écrit en Ru
 Il montre le trajet du son en trois étapes :
 
 1. **Ce que joue l'app** : les canaux qu'elle remplit réellement (mesurés pour chaque appli), et pour
-   VLC, MPC-HC et MPC-BE le codec, les canaux et la fréquence de la piste.
+   VLC, MPC-HC et MPC-BE le codec, les canaux et la fréquence de la piste. Pour les autres lecteurs
+   (Films & TV, Lecteur multimédia, mpv, PotPlayer…), AudioPulse retrouve le fichier qu'ils ont
+   ouvert et lit ses pistes comme MediaInfo (piste par défaut du fichier).
 2. **Ce que fait Windows** : format du mixeur, canaux, niveau réel de chaque canal.
 3. **Ce qui sort** : périphérique de sortie, ton installation réelle d'enceintes (déclarée, ou lue
    dans Windows) et l'audio spatial s'il est actif (Windows Sonic, Dolby Atmos, DTS).
