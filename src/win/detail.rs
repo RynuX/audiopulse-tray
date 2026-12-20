@@ -6,13 +6,13 @@
 
 use super::util::wide;
 use crate::channels;
-use crate::model::{Snapshot, Stage, TileKind, Tone, TrackRow};
+use crate::model::{Port, Snapshot, Stage, StageIcon, TileKind, Tone, TrackRow};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -156,6 +156,14 @@ impl Detail {
                 &pref as *const _ as *const _,
                 std::mem::size_of_val(&pref) as u32,
             );
+            // Bordure sombre discrète (Windows 11 ; ignoré ailleurs).
+            let border = C_EDGE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const _,
+                std::mem::size_of_val(&border) as u32,
+            );
             STATE.with(|s| s.borrow_mut().hwnd = Some(hwnd));
             relayout(hwnd, true);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -186,6 +194,55 @@ impl Detail {
                 let _ = DestroyWindow(h);
             }
         }
+    }
+}
+
+/// Icônes lues dans les exécutables, gardées pour la session.
+mod icons {
+    use super::super::process;
+    use super::super::util::wide;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows::Win32::UI::Shell::ExtractIconExW;
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+    thread_local! {
+        static APPS: RefCell<HashMap<u32, Option<HICON>>> = RefCell::new(HashMap::new());
+        static SYSTEM: RefCell<Option<Option<HICON>>> = const { RefCell::new(None) };
+    }
+
+    /// Petite icône (16 px) du premier groupe d'icônes d'un fichier.
+    fn from_file(path: &str) -> Option<HICON> {
+        let w = wide(path);
+        let mut small = HICON::default();
+        let n = unsafe { ExtractIconExW(PCWSTR(w.as_ptr()), 0, None, Some(&mut small), 1) };
+        (n > 0 && !small.is_invalid()).then_some(small)
+    }
+
+    /// Icône de l'exécutable du processus (VLC, navigateur…).
+    pub fn app(pid: u32) -> Option<HICON> {
+        APPS.with(|m| {
+            *m.borrow_mut()
+                .entry(pid)
+                .or_insert_with(|| process::exe_path(pid).and_then(|p| from_file(&p)))
+        })
+    }
+
+    /// Icône du mélangeur de volume de Windows, pour l'étape « Mixeur ».
+    pub fn system() -> Option<HICON> {
+        SYSTEM.with(|s| {
+            *s.borrow_mut().get_or_insert_with(|| {
+                let mut buf = [0u16; 260];
+                let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+                if n == 0 || n >= buf.len() {
+                    return None;
+                }
+                let dir = String::from_utf16_lossy(&buf[..n]);
+                from_file(&format!("{dir}\\SndVol.exe"))
+            })
+        })
     }
 }
 
@@ -444,18 +501,37 @@ fn fold_at(hits: &[(RECT, Fold)], pt: POINT) -> Option<Fold> {
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
-const C_BG: COLORREF = rgb(0x20, 0x20, 0x20);
-const C_CARD: COLORREF = rgb(0x2b, 0x2b, 0x2b);
-const C_LINE: COLORREF = rgb(0x3a, 0x3a, 0x3a);
-const C_TEXT: COLORREF = rgb(0xff, 0xff, 0xff);
-const C_TEXT2: COLORREF = rgb(0xe0, 0xe0, 0xe0);
-const C_MUTED: COLORREF = rgb(0xb8, 0xb8, 0xb8);
-const C_BAR_BG: COLORREF = rgb(0x33, 0x33, 0x33);
-const C_BAR: COLORREF = rgb(0x4c, 0xc2, 0xff);
+// Piste « Signature » : noir, données en blanc, la marque en dégradé
+// violet → orange (liseré du haut, nom), jamais en aplat. Les couleurs
+// d'état (vert, orange, rouge, violet, bleu) restent des aplats.
+const C_BG: COLORREF = rgb(0x0a, 0x0c, 0x11);
+const C_CARD: COLORREF = rgb(0x10, 0x13, 0x1a);
+const C_LINE: COLORREF = rgb(0x1d, 0x22, 0x30);
+const C_EDGE: COLORREF = rgb(0x23, 0x28, 0x38);
+const C_NEUTRAL: COLORREF = rgb(0x2a, 0x31, 0x42);
+const C_TEXT: COLORREF = rgb(0xf3, 0xf5, 0xf9);
+const C_TEXT2: COLORREF = rgb(0xe2, 0xe7, 0xef);
+const C_MUTED: COLORREF = rgb(0xa0, 0xa8, 0xb8);
+const C_BAR_BG: COLORREF = rgb(0x15, 0x19, 0x25);
+const C_BAR: COLORREF = rgb(0xe9, 0xed, 0xf4);
+const C_VIOLET: COLORREF = rgb(0x9b, 0x4d, 0xff);
+const C_ORANGE: COLORREF = rgb(0xff, 0x7a, 0x1a);
+
+/// Couleur du trait qui relie deux étapes : vert sans perte, orange si le
+/// flux change, etc.
+fn link_color(t: Tone) -> COLORREF {
+    match t {
+        Tone::Ok => rgb(0x4c, 0xc7, 0x7a),
+        Tone::Warn => rgb(0xff, 0x9a, 0x3c),
+        Tone::Bad => rgb(0xff, 0x6b, 0x78),
+        Tone::Bitstream => rgb(0xa8, 0x7b, 0xff),
+        Tone::Info => rgb(0x6f, 0xa8, 0xff),
+    }
+}
 
 fn tone_color(t: Tone) -> COLORREF {
     match t {
-        Tone::Ok => rgb(0x9e, 0xe6, 0xa0),
+        Tone::Ok => rgb(0x8f, 0xe3, 0xae),
         Tone::Warn => rgb(0xff, 0xb8, 0x70),
         Tone::Bad => rgb(0xff, 0x9a, 0xa4),
         Tone::Bitstream => rgb(0xc7, 0xa3, 0xff),
@@ -468,6 +544,7 @@ fn tone_bg(t: Tone) -> (COLORREF, COLORREF) {
         Tone::Bad => (rgb(0x3d, 0x22, 0x26), rgb(0x7a, 0x33, 0x3c)),
         Tone::Warn => (rgb(0x3a, 0x2c, 0x1e), rgb(0x6b, 0x4a, 0x20)),
         Tone::Bitstream => (rgb(0x2c, 0x25, 0x3d), rgb(0x55, 0x40, 0x80)),
+        Tone::Ok => (rgb(0x0e, 0x20, 0x16), rgb(0x23, 0x50, 0x2f)),
         _ => (rgb(0x23, 0x2c, 0x3d), rgb(0x34, 0x4a, 0x70)),
     }
 }
@@ -852,7 +929,7 @@ impl Painter {
             let name = channels::short_name(t.bit);
             let (fill, border, text, label) = match &t.kind {
                 TileKind::Active => (
-                    blend(C_CARD, C_BAR, 0.35 + 0.65 * frac),
+                    blend(C_CARD, C_BAR, 0.12 + 0.33 * frac),
                     None,
                     C_TEXT,
                     name.to_string(),
@@ -966,6 +1043,300 @@ impl Painter {
         }
     }
 
+    /// Dégradé horizontal (GDI GradientFill).
+    fn hgrad(&self, r: RECT, c0: COLORREF, c1: COLORREF) {
+        self.gradient(r, c0, c1, GRADIENT_FILL_RECT_H);
+    }
+
+    fn gradient(&self, r: RECT, c0: COLORREF, c1: COLORREF, mode: GRADIENT_FILL) {
+        if self.dry || r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        let v = |x: i32, y: i32, c: COLORREF| TRIVERTEX {
+            x,
+            y,
+            Red: ((c.0 & 0xff) as u16) << 8,
+            Green: (((c.0 >> 8) & 0xff) as u16) << 8,
+            Blue: (((c.0 >> 16) & 0xff) as u16) << 8,
+            Alpha: 0,
+        };
+        let verts = [v(r.left, r.top, c0), v(r.right, r.bottom, c1)];
+        let mesh = GRADIENT_RECT {
+            UpperLeft: 0,
+            LowerRight: 1,
+        };
+        unsafe {
+            let _ = GradientFill(self.dc, &verts, &mesh as *const _ as *const _, 1, mode);
+        }
+    }
+
+    /// Liseré violet → orange en haut de la fenêtre, avec une lueur qui
+    /// s'éteint vers le bas (rangées de plus en plus proches du fond).
+    fn brand_strip(&self) {
+        let h = self.px(3.0).max(2);
+        self.hgrad(
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.w,
+                bottom: h,
+            },
+            C_VIOLET,
+            C_ORANGE,
+        );
+        let glow = self.px(8.0).max(3);
+        for k in 0..glow {
+            let t = 0.32 * (1.0 - k as f32 / glow as f32);
+            self.hgrad(
+                RECT {
+                    left: 0,
+                    top: h + k,
+                    right: self.w,
+                    bottom: h + k + 1,
+                },
+                blend(C_BG, C_VIOLET, t),
+                blend(C_BG, C_ORANGE, t),
+            );
+        }
+    }
+
+    /// Carte à bordure en dégradé vertical (couleur du haut → du bas).
+    fn grad_card(&self, r: RECT, top: COLORREF, bottom: COLORREF, radius: f32) {
+        if self.dry {
+            return;
+        }
+        let d = self.px(radius * 2.0);
+        unsafe {
+            let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
+            SelectClipRgn(self.dc, Some(rgn));
+            self.gradient(r, top, bottom, GRADIENT_FILL_RECT_V);
+            SelectClipRgn(self.dc, None);
+            let _ = DeleteObject(rgn.into());
+        }
+        let b = self.px(1.0).max(1);
+        self.round_rect(
+            RECT {
+                left: r.left + b,
+                top: r.top + b,
+                right: r.right - b,
+                bottom: r.bottom - b,
+            },
+            C_CARD,
+            None,
+            (radius - 1.0).max(1.0),
+        );
+    }
+
+    /// Étiquette d'état (aplat + texte) ; renvoie sa largeur et sa hauteur.
+    fn pill(&self, text: &str, tone: Tone, x: i32, y: i32, max_w: i32) -> (i32, i32) {
+        let padx = self.px(7.0);
+        let pady = self.px(3.0);
+        let tw = self
+            .text_width(text, self.fonts.small)
+            .min(max_w - 2 * padx);
+        let th = self.text_height(self.fonts.small);
+        let (w, h) = (tw + 2 * padx, th + 2 * pady);
+        let (bg, border) = tone_bg(tone);
+        self.round_rect(
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            bg,
+            Some(border),
+            3.0,
+        );
+        self.text(
+            text,
+            self.fonts.small,
+            tone_color(tone),
+            x + padx,
+            x + w - padx,
+            y + pady,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        (w, h)
+    }
+
+    /// Trait vertical qui relie deux étapes, coloré selon ce qui arrive au
+    /// flux (vert : sans perte, orange : changement…), avec une petite lueur,
+    /// et ses étiquettes à droite (une étiquette = une info).
+    fn link(&mut self, st: &Stage, x0: i32, x1: i32) {
+        let lx = x0 + self.px(22.0);
+        let px0 = lx + self.px(14.0);
+        let vpad = self.px(7.0);
+        let gap = self.px(6.0);
+        // Placement des étiquettes, à la ligne si besoin (mesure à blanc).
+        let mut place: Vec<(i32, i32)> = Vec::new();
+        let (mut x, mut y, mut row_h) = (px0, self.y + vpad, 0);
+        let was_dry = self.dry;
+        self.dry = true;
+        let sizes: Vec<(i32, i32)> = st
+            .labels
+            .iter()
+            .map(|(t, tone)| self.pill(t, *tone, 0, 0, x1 - px0))
+            .collect();
+        self.dry = was_dry;
+        for (w, h) in &sizes {
+            if x > px0 && x + w > x1 {
+                x = px0;
+                y += row_h + gap;
+                row_h = 0;
+            }
+            place.push((x, y));
+            x += w + gap;
+            row_h = row_h.max(*h);
+        }
+        let bottom = if sizes.is_empty() {
+            self.y + self.px(14.0)
+        } else {
+            y + row_h + vpad
+        };
+        let color = st
+            .arrow
+            .as_ref()
+            .map(|(_, t)| link_color(*t))
+            .unwrap_or(C_NEUTRAL);
+        // Lueur : deux bandes plus larges, de plus en plus proches du fond.
+        let core = self.px(3.0).max(2);
+        if st.arrow.is_some() {
+            for (half, t) in [(self.px(5.5), 0.12), (self.px(3.5), 0.30)] {
+                self.round_rect(
+                    RECT {
+                        left: lx + core / 2 - half,
+                        top: self.y,
+                        right: lx + core / 2 + half,
+                        bottom,
+                    },
+                    blend(C_BG, color, t),
+                    None,
+                    2.0,
+                );
+            }
+        }
+        self.round_rect(
+            RECT {
+                left: lx,
+                top: self.y,
+                right: lx + core,
+                bottom,
+            },
+            color,
+            None,
+            1.5,
+        );
+        for ((t, tone), (px, py)) in st.labels.iter().zip(place) {
+            self.pill(t, *tone, px, py, x1 - px0);
+        }
+        self.y = bottom;
+    }
+
+    /// Icône d'une étape : celle de l'appli, celle de Windows, ou le
+    /// pictogramme de la prise.
+    fn stage_icon(&self, icon: StageIcon, x: i32, y: i32, sz: i32) {
+        if self.dry {
+            return;
+        }
+        let hicon = match icon {
+            StageIcon::None => return,
+            StageIcon::App(pid) => icons::app(pid),
+            StageIcon::System => icons::system(),
+            StageIcon::Port(p) => {
+                self.port_icon(p, x, y, sz);
+                return;
+            }
+        };
+        if let Some(h) = hicon {
+            unsafe {
+                let _ = DrawIconEx(self.dc, x, y, h, sz, sz, 0, None, DI_NORMAL);
+            }
+        }
+    }
+
+    /// Silhouette de prise dessinée (pas de logo officiel : HDMI, USB et
+    /// DisplayPort sont des marques sous licence).
+    fn port_icon(&self, p: Port, x: i32, y: i32, sz: i32) {
+        if p == Port::Bluetooth {
+            self.text(
+                &'\u{E702}'.to_string(),
+                self.fonts.icons,
+                C_TEXT2,
+                x,
+                x + sz,
+                y,
+                DT_CENTER | DT_SINGLELINE,
+            );
+            return;
+        }
+        // Coordonnées sur une grille 24×24, comme les maquettes.
+        let f = sz as f32 / 24.0;
+        let pt = |px: f32, py: f32| POINT {
+            x: x + (px * f).round() as i32,
+            y: y + (py * f).round() as i32,
+        };
+        unsafe {
+            let pen = CreatePen(PS_SOLID, self.px(1.4).max(1), C_TEXT2);
+            let op = SelectObject(self.dc, pen.into());
+            let ob = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
+            match p {
+                Port::Hdmi => {
+                    let pts = [
+                        pt(2.0, 8.0),
+                        pt(22.0, 8.0),
+                        pt(22.0, 13.0),
+                        pt(19.0, 16.0),
+                        pt(5.0, 16.0),
+                        pt(2.0, 13.0),
+                    ];
+                    let _ = Polygon(self.dc, &pts);
+                }
+                Port::Dp => {
+                    let pts = [
+                        pt(2.0, 8.0),
+                        pt(22.0, 8.0),
+                        pt(22.0, 16.0),
+                        pt(6.0, 16.0),
+                        pt(2.0, 12.0),
+                    ];
+                    let _ = Polygon(self.dc, &pts);
+                }
+                Port::Usb => {
+                    let (a, b) = (pt(3.0, 8.0), pt(21.0, 16.0));
+                    let _ = Rectangle(self.dc, a.x, a.y, b.x, b.y);
+                    for sx in [7.0, 14.0] {
+                        let (a, b) = (pt(sx, 10.5), pt(sx + 3.0, 12.5));
+                        let _ = Rectangle(self.dc, a.x, a.y, b.x, b.y);
+                    }
+                }
+                Port::Spdif => {
+                    let pts = [
+                        pt(7.0, 6.0),
+                        pt(17.0, 6.0),
+                        pt(20.0, 9.0),
+                        pt(20.0, 18.0),
+                        pt(4.0, 18.0),
+                        pt(4.0, 9.0),
+                    ];
+                    let _ = Polygon(self.dc, &pts);
+                    let (a, b) = (pt(10.0, 10.5), pt(14.0, 14.5));
+                    let _ = Ellipse(self.dc, a.x, a.y, b.x, b.y);
+                }
+                Port::Jack => {
+                    let (a, b) = (pt(5.0, 5.0), pt(19.0, 19.0));
+                    let _ = Ellipse(self.dc, a.x, a.y, b.x, b.y);
+                    let (a, b) = (pt(9.5, 9.5), pt(14.5, 14.5));
+                    let _ = Ellipse(self.dc, a.x, a.y, b.x, b.y);
+                }
+                Port::Bluetooth => {}
+            }
+            SelectObject(self.dc, ob);
+            SelectObject(self.dc, op);
+            let _ = DeleteObject(pen.into());
+        }
+    }
+
     fn paint(&mut self, snap: Option<&Snapshot>, badge: Option<HICON>, pinned: bool) {
         let pad = self.px(16.0);
         let x0 = pad;
@@ -987,6 +1358,9 @@ impl Painter {
             return;
         };
 
+        // Liseré lumineux du haut : la signature, en dégradé violet → orange.
+        self.brand_strip();
+
         // En-tête : icône, nom, statut.
         let icon_sz = self.px(22.0);
         if let (Some(ic), false) = (badge, self.dry) {
@@ -996,14 +1370,28 @@ impl Painter {
                 );
             }
         }
+        let name_x = x0 + icon_sz + self.px(10.0);
         let th = self.text(
             "AudioPulse",
             self.fonts.bold,
             C_TEXT,
-            x0 + icon_sz + self.px(10.0),
+            name_x,
             x1,
             self.y + self.px(1.0),
             DT_LEFT | DT_SINGLELINE,
+        );
+        // Soulignement du nom, même dégradé.
+        let uy = self.y + self.px(1.0) + th + self.px(1.0);
+        let uw = self.text_width("AudioPulse", self.fonts.bold);
+        self.hgrad(
+            RECT {
+                left: name_x,
+                top: uy,
+                right: name_x + uw,
+                bottom: uy + self.px(2.0).max(1),
+            },
+            C_VIOLET,
+            C_ORANGE,
         );
         let status = if pinned {
             format!("{} · épinglée", s.status_line)
@@ -1021,20 +1409,15 @@ impl Painter {
         );
         self.y += icon_sz.max(th) + gap;
 
-        // Étapes.
-        for st in &s.stages {
-            if let Some((a, tone)) = &st.arrow {
-                let h = self.text(
-                    &format!("↓  {a}"),
-                    self.fonts.small,
-                    tone_color(*tone),
-                    x0 + self.px(10.0),
-                    x1,
-                    self.y,
-                    DT_LEFT | DT_WORDBREAK,
-                );
-                self.y += h + self.px(6.0);
+        // Étapes, reliées par un trait coloré selon ce qui arrive au flux.
+        let link_of = |st: &Stage| st.arrow.as_ref().map(|(_, t)| link_color(*t));
+        for (i, st) in s.stages.iter().enumerate() {
+            if i > 0 {
+                self.link(st, x0, x1);
             }
+            // Bordure en dégradé : du trait qui arrive au trait qui part.
+            let edge_top = if i > 0 { link_of(st) } else { None }.unwrap_or(C_NEUTRAL);
+            let edge_bottom = s.stages.get(i + 1).and_then(link_of).unwrap_or(C_NEUTRAL);
             let top = self.y;
             let ip = self.px(12.0);
             let (cx0, cx1) = (x0 + ip, x1 - ip);
@@ -1052,8 +1435,9 @@ impl Painter {
                     y,
                     DT_LEFT | DT_SINGLELINE,
                 );
+                let via = st.via.to_uppercase();
                 p.text(
-                    &st.via.to_uppercase(),
+                    &via,
                     p.fonts.caps,
                     C_MUTED,
                     cx0,
@@ -1061,6 +1445,9 @@ impl Painter {
                     y,
                     DT_RIGHT | DT_SINGLELINE,
                 );
+                let isz = p.px(16.0);
+                let ix = cx1 - p.text_width(&via, p.fonts.caps) - p.px(6.0) - isz;
+                p.stage_icon(st.icon, ix, y + (h - isz) / 2, isz);
                 y += h + p.px(4.0);
                 if let Some(b) = &st.codec_badge {
                     // Badge typographique neutre : le nom du format, pas son logo.
@@ -1134,21 +1521,21 @@ impl Painter {
             self.dry = true;
             let bottom = inner(self, top + ip) + ip;
             self.dry = was_dry;
-            self.round_rect(
+            self.grad_card(
                 RECT {
                     left: x0,
                     top,
                     right: x1,
                     bottom,
                 },
-                C_CARD,
-                Some(C_LINE),
-                8.0,
+                edge_top,
+                edge_bottom,
+                6.0,
             );
             inner(self, top + ip);
-            self.y = bottom + self.px(8.0);
+            self.y = bottom;
         }
-        self.y += gap - self.px(8.0);
+        self.y += gap;
 
         // Pistes audio du média : toutes, la jouée en évidence.
         if !s.tracks.is_empty() {
@@ -1245,30 +1632,6 @@ impl Painter {
             );
             self.room(s, x0, top, x1 - x0, h);
             self.y = top + h + self.px(6.0);
-            // Légende : seulement ce qui est à l'écran.
-            let mut legend: Vec<&str> = Vec::new();
-            let has = |f: &dyn Fn(&TileKind) -> bool| s.room.iter().any(|t| f(&t.kind));
-            if has(&|k| matches!(k, TileKind::Merged(_))) {
-                legend.push("pointillé → fusionné dans");
-            }
-            if has(&|k| matches!(k, TileKind::Upmix)) {
-                legend.push("bleu : ajouté (upmix)");
-            }
-            if has(&|k| matches!(k, TileKind::Void)) {
-                legend.push("rouge : sans enceinte");
-            }
-            if !legend.is_empty() {
-                let lh = self.text(
-                    &legend.join(" · "),
-                    self.fonts.small,
-                    C_MUTED,
-                    x0,
-                    x1,
-                    self.y,
-                    DT_LEFT | DT_WORDBREAK,
-                );
-                self.y += lh;
-            }
             self.y += gap;
         }
 

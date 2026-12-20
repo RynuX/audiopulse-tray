@@ -291,6 +291,8 @@ pub struct WindowsAudio {
     pub device_format: Option<SampleFormat>,
     /// Type de sortie déclaré par le pilote (« Casque », « Enceintes »…).
     pub output_kind: Option<String>,
+    /// Prise utilisée (HDMI, USB, S/PDIF…), si le pilote le dit.
+    pub port: Option<Port>,
     /// Pic récent par canal du mixeur, dans l'ordre du masque.
     pub peaks: Vec<f32>,
     /// Canaux de sortie actifs dans les ~20 dernières secondes.
@@ -342,6 +344,47 @@ pub struct Stage {
     pub sub: String,
     /// Texte de la flèche qui mène à cette étape, et son ton.
     pub arrow: Option<(String, Tone)>,
+    /// La même flèche en étiquettes : une étiquette = une info.
+    pub labels: Vec<(String, Tone)>,
+    /// Icône à côté de `via` (appli, Windows, prise).
+    pub icon: StageIcon,
+}
+
+/// Icône d'une étape, à côté de son libellé « via ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageIcon {
+    #[default]
+    None,
+    /// Icône de l'exécutable de ce processus.
+    App(u32),
+    /// Icône système de Windows (mélangeur de volume).
+    System,
+    /// Pictogramme de la prise de sortie.
+    Port(Port),
+}
+
+/// Type de prise de la sortie, d'après son pilote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    Hdmi,
+    Dp,
+    Usb,
+    Spdif,
+    Jack,
+    Bluetooth,
+}
+
+impl Port {
+    pub fn label(self) -> &'static str {
+        match self {
+            Port::Hdmi => "HDMI",
+            Port::Dp => "DisplayPort",
+            Port::Usb => "USB",
+            Port::Spdif => "S/PDIF",
+            Port::Jack => "Jack",
+            Port::Bluetooth => "Bluetooth",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -89,6 +89,18 @@ fn output_kind(win: &WindowsAudio) -> Option<String> {
     }
 }
 
+/// Libellé « via » de la sortie : la prise si on la connaît (« HDMI »,
+/// « Casque · USB »), sinon le type déclaré par le pilote.
+fn output_via(win: &WindowsAudio) -> String {
+    let kind = output_kind(win);
+    match (kind, win.port) {
+        (Some(k), Some(p)) if k.contains("asque") => format!("{k} · {}", p.label()),
+        (_, Some(p)) => p.label().to_string(),
+        (Some(k), None) => k,
+        (None, None) => "Périphérique".into(),
+    }
+}
+
 /// Casque réglé en 5.1/7.1 dans Windows : il n'a presque toujours que deux
 /// haut-parleurs, et son pilote (ou son logiciel) virtualise les canaux en
 /// son spatial pour deux oreilles.
@@ -450,6 +462,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 line: line.join(" · "),
                 sub: sub.join(" · "),
                 arrow: None,
+                labels: Vec::new(),
+                icon: focus_app.map(|a| StageIcon::App(a.pid)).unwrap_or_default(),
             });
         }
         None => {
@@ -503,6 +517,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 line,
                 sub,
                 arrow: None,
+                labels: Vec::new(),
+                icon: focus_app.map(|a| StageIcon::App(a.pid)).unwrap_or_default(),
             });
         }
     }
@@ -578,6 +594,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             }
         }
     }
+    // Une étiquette par info : « VLC : downmix 7.1 → 5.1 », « SL → BL »…
+    let labels2: Vec<(String, Tone)> = arrow2
+        .iter()
+        .flat_map(|(t, tone)| t.split(" | ").map(|p| (p.to_string(), *tone)))
+        .collect();
     let arrow2 = if arrow2.is_empty() {
         None
     } else {
@@ -618,6 +639,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 khz(mix.sample_rate)
             ),
             arrow: arrow2,
+            labels: labels2,
+            icon: StageIcon::System,
         });
     } else {
         stages.push(Stage {
@@ -642,6 +665,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 String::new()
             },
             arrow: arrow2,
+            labels: labels2,
+            icon: StageIcon::System,
         });
     }
 
@@ -652,44 +677,52 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         if d.bits == mix.bits && d.float == mix.float && d.sample_rate == mix.sample_rate {
             return None;
         }
-        let mut t = format!(
-            "{} {} bits → {} {} bits",
-            if mix.float { "Flottant" } else { "Entier" },
-            mix.bits,
-            if d.float { "flottant" } else { "entier" },
-            d.bits
-        );
-        if d.sample_rate != mix.sample_rate {
-            t.push_str(&format!(
-                " · {} → {}",
-                khz(mix.sample_rate),
-                khz(d.sample_rate)
-            ));
-        }
-        let src_bits = source.as_ref().and_then(|s| s.bit_depth);
-        if !d.float {
-            match src_bits {
-                Some(b) if b <= d.bits as u32 => {
-                    t.push_str(&format!(", sans perte pour une source {b} bits"))
+        let mut parts: Vec<String> = Vec::new();
+        if d.bits != mix.bits || d.float != mix.float {
+            let mut t = format!(
+                "{} {} bits → {} {} bits",
+                if mix.float { "Flottant" } else { "Entier" },
+                mix.bits,
+                if d.float { "flottant" } else { "entier" },
+                d.bits
+            );
+            let src_bits = source.as_ref().and_then(|s| s.bit_depth);
+            if !d.float {
+                match src_bits {
+                    Some(b) if b <= d.bits as u32 => {
+                        t.push_str(&format!(", sans perte pour une source {b} bits"))
+                    }
+                    Some(b) => t.push_str(&format!(", source {b} bits arrondie")),
+                    None => {}
                 }
-                Some(b) => t.push_str(&format!(", source {b} bits arrondie")),
-                None => {}
             }
+            parts.push(t);
         }
-        Some(t)
+        if d.sample_rate != mix.sample_rate {
+            parts.push(format!("{} → {}", khz(mix.sample_rate), khz(d.sample_rate)));
+        }
+        Some(parts)
     });
     let arrow3 = if bitstream {
         Some(("Décodé par l'ampli".to_string(), Tone::Bitstream))
     } else if !void.is_empty() {
         Some((format!("{} canaux sans enceinte", void.len()), Tone::Bad))
-    } else if let Some(c) = conversion {
-        Some((c, Tone::Ok))
+    } else if let Some(c) = &conversion {
+        Some((c.join(" · "), Tone::Ok))
     } else {
         Some(("Envoyé tel quel".to_string(), Tone::Ok))
     };
+    // Une étiquette par conversion (bits, fréquence).
+    let labels3: Vec<(String, Tone)> = match (&arrow3, &conversion) {
+        (Some((_, Tone::Ok)), Some(parts)) if !bitstream && void.is_empty() => {
+            parts.iter().map(|p| (p.clone(), Tone::Ok)).collect()
+        }
+        (Some((t, tone)), _) => vec![(t.clone(), *tone)],
+        _ => Vec::new(),
+    };
     stages.push(Stage {
         step: "3 · Sortie",
-        via: output_kind(win).unwrap_or_else(|| "Périphérique".into()),
+        via: output_via(win),
         codec_badge: None,
         aside: String::new(),
         title: win.device_name.clone(),
@@ -724,6 +757,8 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             sub.join(" · ")
         },
         arrow: arrow3,
+        labels: labels3,
+        icon: win.port.map(StageIcon::Port).unwrap_or_default(),
     });
 
     // ---- Alertes -----------------------------------------------------------
@@ -1162,6 +1197,7 @@ mod tests {
             }),
             device_format: None,
             output_kind: None,
+            port: None,
             peaks: peaks.to_vec(),
             recent: Vec::new(),
             apps: apps
@@ -1273,6 +1309,11 @@ mod tests {
         let arrow = s.stages[1].arrow.as_ref().unwrap();
         assert_eq!(arrow.1, Tone::Warn);
         assert_eq!(arrow.0, "VLC : downmix 7.1 → 5.1 | BL → SL | BR → SR");
+        // Une étiquette = une info.
+        let labels: Vec<&str> = s.stages[1].labels.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(labels, ["VLC : downmix 7.1 → 5.1", "BL → SL", "BR → SR"]);
+        assert!(s.stages[1].labels.iter().all(|l| l.1 == Tone::Warn));
+        assert_eq!(s.stages[1].icon, StageIcon::System);
         assert_eq!(s.stages[0].title, "DTS 7.1 → 5.1");
         assert!(
             s.warnings.iter().any(|w| w
@@ -1766,5 +1807,26 @@ mod tests {
         assert_eq!(khz(48000), "48 kHz");
         assert_eq!(khz(44100), "44,1 kHz");
         assert_eq!(khz(88200), "88,2 kHz");
+    }
+
+    #[test]
+    fn device_conversion_labels_are_split() {
+        let cfg = Config::default();
+        let mut w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]);
+        w.device_format = Some(SampleFormat {
+            channel_mask: MASK_5_1,
+            channels: 6,
+            sample_rate: 44100,
+            bits: 24,
+            float: false,
+        });
+        w.port = Some(Port::Hdmi);
+        let s = run(&cfg, &vlc(Codec::Eac3, MASK_5_1, 48000), &w);
+        let st = &s.stages[2];
+        assert_eq!(st.labels.len(), 2, "{:?}", st.labels);
+        assert!(st.labels[0].0.starts_with("Flottant 32 bits → entier 24 bits"));
+        assert_eq!(st.labels[1].0, "48 kHz → 44,1 kHz");
+        assert_eq!(st.via, "HDMI");
+        assert_eq!(st.icon, StageIcon::Port(Port::Hdmi));
     }
 }

@@ -54,8 +54,8 @@ pub fn running(prefixes: &[&str]) -> Option<(String, u32)> {
     }
 }
 
-/// « vlc.exe » pour un PID, ou `None` si inaccessible.
-pub fn exe_name(pid: u32) -> Option<String> {
+/// Chemin complet de l'exécutable d'un PID, ou `None` si inaccessible.
+pub fn exe_path(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -67,9 +67,13 @@ pub fn exe_name(pid: u32) -> Option<String> {
             QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
         r.ok()?;
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit(['\\', '/']).next().map(str::to_string)
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// « vlc.exe » pour un PID, ou `None` si inaccessible.
+pub fn exe_name(pid: u32) -> Option<String> {
+    exe_path(pid).and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_string))
 }
 
 /// Titres des fenêtres visibles de chaque exécutable demandé (noms en
