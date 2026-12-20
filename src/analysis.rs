@@ -79,7 +79,7 @@ fn virtual_headset(win: &WindowsAudio, out_mask: u32) -> Option<String> {
     let n = out_mask.count_ones();
     (n > 2 && win.spatial.is_none()).then(|| {
         format!(
-            "Casque {} : {n} canaux virtualisés en 2 par son pilote",
+            "Casque {} : {n} canaux virtualisés en 2",
             channels::Layout::from_mask(out_mask).label()
         )
     })
@@ -1711,7 +1711,7 @@ mod tests {
                 .last()
                 .unwrap()
                 .sub
-                .contains("Casque 7.1 : 8 canaux virtualisés en 2 par son pilote"),
+                .contains("Casque 7.1 : 8 canaux virtualisés en 2"),
             "{}",
             s.stages.last().unwrap().sub
         );
