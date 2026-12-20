@@ -443,7 +443,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 .unwrap_or_default();
             stages.push(Stage {
                 step: "1 · Ce que joue l'app",
-                via: format!("{} ({})", s.status.player, s.status.via),
+                via: s.status.player.clone(),
                 codec_badge: Some(format_name(&s.codec, s.immersive).to_uppercase()),
                 aside: String::new(),
                 title: format!("{}{}", format_name(&s.codec, s.immersive), layout),
