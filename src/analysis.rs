@@ -68,6 +68,23 @@ fn names(bits: &[u32]) -> String {
         .join(", ")
 }
 
+/// Casque réglé en 5.1/7.1 dans Windows : il n'a presque toujours que deux
+/// haut-parleurs, et son pilote (ou son logiciel) virtualise les canaux en
+/// son spatial pour deux oreilles.
+fn virtual_headset(win: &WindowsAudio, out_mask: u32) -> Option<String> {
+    let kind = win.output_kind.as_deref()?;
+    if !kind.contains("asque") {
+        return None;
+    }
+    let n = out_mask.count_ones();
+    (n > 2 && win.spatial.is_none()).then(|| {
+        format!(
+            "Casque {} : {n} canaux virtualisés en 2",
+            channels::Layout::from_mask(out_mask).label()
+        )
+    })
+}
+
 pub fn analyze(inp: &Inputs) -> Snapshot {
     let cfg = inp.cfg;
     let win = inp.win;
@@ -677,6 +694,9 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             }
             if let Some(sp) = &win.spatial {
                 sub.push(format!("Audio spatial : {}", sp.name));
+            }
+            if let Some(n) = virtual_headset(win, out_mask) {
+                sub.push(n);
             }
             sub.join(" · ")
         },
@@ -1677,6 +1697,29 @@ mod tests {
         let s = run(&cfg, &v, &win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]));
         let a = &s.stages[1].arrow.as_ref().unwrap().0;
         assert!(a.contains("VLC : downmix 7.1 → 5.1"), "{a}");
+    }
+
+    #[test]
+    fn headset_71_is_virtualized() {
+        let cfg = Config::default();
+        let mut w = win(MASK_7_1, &[0.5; 8], &[("vlc.exe", 0.5)]);
+        w.output_kind = Some("Casque".into());
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.stages.last().unwrap().via, "Casque");
+        assert!(
+            s.stages
+                .last()
+                .unwrap()
+                .sub
+                .contains("Casque 7.1 : 8 canaux virtualisés en 2"),
+            "{}",
+            s.stages.last().unwrap().sub
+        );
+        // Casque stéréo : rien à dire.
+        let mut w = win(MASK_STEREO, &[0.5; 2], &[("vlc.exe", 0.5)]);
+        w.output_kind = Some("Casque".into());
+        let s = run(&cfg, &[], &w);
+        assert!(!s.stages.last().unwrap().sub.contains("virtualisés"));
     }
 
     #[test]
