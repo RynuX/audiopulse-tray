@@ -51,6 +51,8 @@ pub struct Wasapi {
     /// Format envoyé au pilote après le mixeur (réglage « Format par défaut »
     /// des Paramètres son, ex. 24 bits / 48 kHz).
     pub device_format: Option<SampleFormat>,
+    /// Type de sortie déclaré par le pilote (EndpointFormFactor).
+    pub output_kind: Option<String>,
     meter: Option<IAudioMeterInformation>,
     /// Pic max par canal depuis le dernier `take_peaks`.
     peak_acc: Vec<f32>,
@@ -73,6 +75,7 @@ impl Wasapi {
             device_name: String::new(),
             mix: None,
             device_format: None,
+            output_kind: None,
             meter: None,
             peak_acc: Vec::new(),
             sessions: Vec::new(),
@@ -125,6 +128,7 @@ impl Wasapi {
                 }
             }
             self.device_format = read_device_format(&dev);
+            self.output_kind = form_factor(&dev);
             return;
         }
 
@@ -136,6 +140,7 @@ impl Wasapi {
         self.device_name = friendly_name(&dev).unwrap_or_else(|| "Sortie audio".into());
         self.mix = read_mix_format(&dev);
         self.device_format = read_device_format(&dev);
+        self.output_kind = form_factor(&dev);
         if self.mix.is_none() {
             self.error = Some("Format du mixeur illisible".into());
         }
@@ -179,6 +184,10 @@ impl Wasapi {
             // Sons système Windows : on les nomme plutôt que d'afficher « PID 0 ».
             let system = unsafe { ctl2.IsSystemSoundsSession() }.0 == 0;
             let pid = unsafe { ctl2.GetProcessId() }.unwrap_or(0);
+            // Nos propres sons (notifications) ne sont pas une appli à suivre.
+            if pid != 0 && pid == std::process::id() {
+                continue;
+            }
             let Ok(meter) = ctl.cast::<IAudioMeterInformation>() else {
                 continue;
             };
@@ -409,6 +418,36 @@ fn friendly_name(dev: &IMMDevice) -> Option<String> {
         CoTaskMemFree(Some(p.0 as *const _));
         s
     }
+}
+
+/// Type de sortie déclaré par le pilote (PKEY_AudioEndpoint_FormFactor) :
+/// plus fiable que le nom, que l'utilisateur peut changer.
+fn form_factor(dev: &IMMDevice) -> Option<String> {
+    use windows::Win32::Media::Audio::PKEY_AudioEndpoint_FormFactor;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Variant::VT_UI4;
+    unsafe {
+        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+        let mut pv = store.GetValue(&PKEY_AudioEndpoint_FormFactor).ok()?;
+        let inner = &pv.Anonymous.Anonymous;
+        let v = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
+        let _ = PropVariantClear(&mut pv);
+        form_factor_label(v?).map(str::to_string)
+    }
+}
+
+/// Libellé d'un EndpointFormFactor.
+fn form_factor_label(v: u32) -> Option<&'static str> {
+    Some(match v {
+        1 => "Enceintes",
+        2 => "Sortie ligne",
+        3 => "Casque",
+        5 => "Micro-casque",
+        6 => "Combiné",
+        8 => "S/PDIF",
+        9 => "HDMI / écran",
+        _ => return None,
+    })
 }
 
 /// Format du périphérique (PKEY_AudioEngine_DeviceFormat : un

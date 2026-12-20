@@ -646,7 +646,10 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     };
     stages.push(Stage {
         step: "3 · Sortie",
-        via: "Périphérique".into(),
+        via: win
+            .output_kind
+            .clone()
+            .unwrap_or_else(|| "Périphérique".into()),
         codec_badge: None,
         aside: String::new(),
         title: win.device_name.clone(),
@@ -1115,6 +1118,7 @@ mod tests {
                 float: true,
             }),
             device_format: None,
+            output_kind: None,
             peaks: peaks.to_vec(),
             recent: Vec::new(),
             apps: apps

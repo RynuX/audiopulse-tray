@@ -6,7 +6,7 @@
 
 use super::util::wide;
 use crate::channels;
-use crate::model::{Snapshot, TileKind, Tone};
+use crate::model::{Snapshot, Stage, TileKind, Tone, TrackRow};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -34,11 +34,58 @@ struct State {
     closed_at: Option<Instant>,
     /// Position choisie par l'utilisateur (glisser l'en-tête), gardée pour la session.
     pos: Option<POINT>,
+    /// Sections dépliées (pistes, historique), gardées pour la session.
+    open: Folds,
+    /// Zones cliquables des en-têtes repliables, mesurées au dernier dessin.
+    hits: Vec<(RECT, Fold)>,
+}
+
+/// Sections repliables de la fenêtre.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Tracks,
+    History,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Folds {
+    tracks: bool,
+    history: bool,
+}
+
+impl Folds {
+    fn get(&self, f: Fold) -> bool {
+        match f {
+            Fold::Tracks => self.tracks,
+            Fold::History => self.history,
+        }
+    }
+    fn toggle(&mut self, f: Fold) {
+        match f {
+            Fold::Tracks => self.tracks = !self.tracks,
+            Fold::History => self.history = !self.history,
+        }
+    }
+}
+
+/// Glyphes de la police Segoe MDL2 Assets (Windows 10 et 11).
+mod glyph {
+    pub const PLAY: char = '\u{E768}';
+    pub const EQUALIZER: char = '\u{E9E9}';
+    pub const SPEAKERS: char = '\u{E7F5}';
+    pub const HEADPHONE: char = '\u{E7F6}';
+    pub const AUDIO: char = '\u{E8D6}';
+    pub const HOME: char = '\u{E80F}';
+    pub const CHART: char = '\u{E9D2}';
+    pub const APPS: char = '\u{ECAA}';
+    pub const HISTORY: char = '\u{E81C}';
+    pub const CHEVRON_RIGHT: char = '\u{E76C}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
 }
 
 thread_local! {
     static STATE: RefCell<State> = const {
-        RefCell::new(State { hwnd: None, owner: HWND(std::ptr::null_mut()), snap: None, badge: None, pinned: false, closed_at: None, pos: None })
+        RefCell::new(State { hwnd: None, owner: HWND(std::ptr::null_mut()), snap: None, badge: None, pinned: false, closed_at: None, pos: None, open: Folds { tracks: false, history: false }, hits: Vec::new() })
     };
 }
 
@@ -167,6 +214,7 @@ fn relayout(hwnd: HWND, initial: bool) {
             let s = s.borrow();
             let dc = GetDC(Some(hwnd));
             let mut p = Painter::new(dc, scale, w, true);
+            p.open = s.open;
             p.paint(s.snap.as_ref(), None, s.pinned);
             let h = p.y;
             ReleaseDC(Some(hwnd), dc);
@@ -267,10 +315,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let old = SelectObject(mem, bmp.into());
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             STATE.with(|s| {
-                let s = s.borrow();
-                let mut p = Painter::new(mem, scale, rc.right, false);
-                p.fill(rc, C_BG);
-                p.paint(s.snap.as_ref(), s.badge, s.pinned);
+                let hits = {
+                    let s = s.borrow();
+                    let mut p = Painter::new(mem, scale, rc.right, false);
+                    p.open = s.open;
+                    p.fill(rc, C_BG);
+                    p.paint(s.snap.as_ref(), s.badge, s.pinned);
+                    std::mem::take(&mut p.hits)
+                };
+                s.borrow_mut().hits = hits;
             });
             let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
             SelectObject(mem, old);
@@ -278,6 +331,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let hit = STATE.with(|s| fold_at(&s.borrow().hits, pt));
+            if let Some(f) = hit {
+                STATE.with(|s| s.borrow_mut().open.toggle(f));
+                relayout(hwnd, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let over = STATE.with(|s| fold_at(&s.borrow().hits, pt).is_some());
+            if over {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(c));
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
@@ -323,6 +402,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Pictogramme d'une étape : lecture, mixeur, enceintes ou casque.
+fn stage_glyph(st: &Stage) -> char {
+    if st.step.starts_with('1') {
+        glyph::PLAY
+    } else if st.step.starts_with('2') {
+        glyph::EQUALIZER
+    } else {
+        // Type déclaré par le pilote (« Casque »), sinon le nom du périphérique.
+        let t = format!("{} {}", st.via, st.title).to_lowercase();
+        if [
+            "casque",
+            "headphone",
+            "headset",
+            "écouteur",
+            "earbud",
+            "buds",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
+        {
+            glyph::HEADPHONE
+        } else {
+            glyph::SPEAKERS
+        }
+    }
+}
+
+fn fold_at(hits: &[(RECT, Fold)], pt: POINT) -> Option<Fold> {
+    hits.iter()
+        .find(|(r, _)| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+        .map(|(_, f)| *f)
 }
 
 // ---------------------------------------------------------------------------
@@ -407,12 +519,14 @@ struct Fonts {
     bold: HFONT,
     title: HFONT,
     caps: HFONT,
+    /// Pictogrammes (Segoe MDL2 Assets).
+    icons: HFONT,
 }
 
 impl Fonts {
     fn new(scale: f32) -> Fonts {
-        let mk = |px: f32, weight: i32| unsafe {
-            let face = wide("Segoe UI");
+        let mk_face = |face: &str, px: f32, weight: i32| unsafe {
+            let face = wide(face);
             CreateFontW(
                 -((px * scale).round() as i32),
                 0,
@@ -430,7 +544,9 @@ impl Fonts {
                 PCWSTR(face.as_ptr()),
             )
         };
+        let mk = |px: f32, weight: i32| mk_face("Segoe UI", px, weight);
         Fonts {
+            icons: mk_face("Segoe MDL2 Assets", 13.0, 400),
             small: mk(11.5, 400),
             body: mk(13.0, 400),
             bold: mk(14.0, 600),
@@ -443,7 +559,9 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
-            for f in [self.small, self.body, self.bold, self.title, self.caps] {
+            for f in [
+                self.small, self.body, self.bold, self.title, self.caps, self.icons,
+            ] {
                 let _ = DeleteObject(f.into());
             }
         }
@@ -457,6 +575,8 @@ struct Painter {
     y: i32,
     dry: bool,
     fonts: Fonts,
+    open: Folds,
+    hits: Vec<(RECT, Fold)>,
 }
 
 impl Painter {
@@ -471,6 +591,8 @@ impl Painter {
             y: 0,
             dry,
             fonts: Fonts::new(scale),
+            open: Folds::default(),
+            hits: Vec::new(),
         }
     }
 
@@ -594,12 +716,74 @@ impl Painter {
         }
     }
 
-    fn caps_header(&mut self, left: &str, right: &str, x0: i32, x1: i32) {
+    /// Pictogramme suivi du texte ; renvoie l'abscisse où commence le texte.
+    fn icon(&self, g: char, color: COLORREF, x: i32, y: i32) -> i32 {
+        let t = g.to_string();
+        self.text(
+            &t,
+            self.fonts.icons,
+            color,
+            x,
+            x + self.px(20.0),
+            y,
+            DT_LEFT | DT_SINGLELINE,
+        );
+        x + self.text_width(&t, self.fonts.icons) + self.px(7.0)
+    }
+
+    /// En-tête repliable : chevron, pictogramme, titre ; résumé à droite.
+    fn fold_header(&mut self, f: Fold, g: char, left: &str, right: &str, x0: i32, x1: i32) {
+        let open = self.open.get(f);
+        let top = self.y;
+        let chev = if open {
+            glyph::CHEVRON_DOWN
+        } else {
+            glyph::CHEVRON_RIGHT
+        };
+        let tx = self.icon(chev, C_MUTED, x0, self.y + self.px(1.0));
+        let tx = self.icon(g, C_TEXT2, tx, self.y);
+        let h = self
+            .text(
+                left,
+                self.fonts.caps,
+                C_MUTED,
+                tx,
+                x1,
+                self.y + self.px(1.0),
+                DT_LEFT | DT_SINGLELINE,
+            )
+            .max(self.text_height(self.fonts.icons));
+        self.text(
+            right,
+            self.fonts.caps,
+            C_MUTED,
+            x0,
+            x1,
+            self.y + self.px(1.0),
+            DT_RIGHT | DT_SINGLELINE,
+        );
+        self.hits.push((
+            RECT {
+                left: x0,
+                top: top - self.px(4.0),
+                right: x1,
+                bottom: top + h + self.px(4.0),
+            },
+            f,
+        ));
+        self.y += h + self.px(if open { 6.0 } else { 0.0 });
+    }
+
+    fn caps_header_icon(&mut self, g: Option<char>, left: &str, right: &str, x0: i32, x1: i32) {
+        let tx = match g {
+            Some(g) => self.icon(g, C_TEXT2, x0, self.y - self.px(1.0)),
+            None => x0,
+        };
         let h = self.text(
             left,
             self.fonts.caps,
             C_MUTED,
-            x0,
+            tx,
             x1,
             self.y,
             DT_LEFT | DT_SINGLELINE,
@@ -857,11 +1041,13 @@ impl Painter {
             // Mesure à blanc puis dessin : le fond de carte doit précéder le texte.
             let inner = |p: &mut Painter, y0: i32| -> i32 {
                 let mut y = y0;
+                let g = stage_glyph(st);
+                let sx = p.icon(g, C_TEXT2, cx0, y - p.px(1.0));
                 let h = p.text(
                     &st.step.to_uppercase(),
                     p.fonts.caps,
                     C_MUTED,
-                    cx0,
+                    sx,
                     cx1,
                     y,
                     DT_LEFT | DT_SINGLELINE,
@@ -971,10 +1157,26 @@ impl Painter {
             } else {
                 "▶ SUPPOSÉE (PISTE PAR DÉFAUT)"
             };
-            self.caps_header("PISTES AUDIO DU MÉDIA", right, x0, x1);
+            let n = s.tracks.len();
+            let summary = if self.open.tracks {
+                right.to_string()
+            } else if n > 1 {
+                format!("{n} PISTES")
+            } else {
+                "1 PISTE".to_string()
+            };
+            self.fold_header(
+                Fold::Tracks,
+                glyph::AUDIO,
+                "PISTES AUDIO DU MÉDIA",
+                &summary,
+                x0,
+                x1,
+            );
             let row_h = self.px(24.0);
             let split = x0 + (x1 - x0) * 52 / 100;
-            for t in &s.tracks {
+            let shown: &[TrackRow] = if self.open.tracks { &s.tracks } else { &[] };
+            for t in shown {
                 let on = t.active || t.assumed;
                 if on {
                     let (bg, border) = tone_bg(Tone::Info);
@@ -1021,7 +1223,8 @@ impl Painter {
 
         // Plan de la pièce : les canaux de l'appli suivie, à leur place.
         if !s.room.is_empty() {
-            self.caps_header(
+            self.caps_header_icon(
+                Some(glyph::HOME),
                 &s.room_title.0.to_uppercase(),
                 &s.room_title.1.to_uppercase(),
                 x0,
@@ -1074,7 +1277,13 @@ impl Painter {
 
         // Niveaux par canal.
         if !s.meters.is_empty() {
-            self.caps_header("NIVEAU PAR CANAL (SORTIE WINDOWS)", "", x0, x1);
+            self.caps_header_icon(
+                Some(glyph::CHART),
+                "NIVEAU PAR CANAL (SORTIE WINDOWS)",
+                "",
+                x0,
+                x1,
+            );
             let n = s.meters.len() as i32;
             let g = self.px(6.0);
             let bw = ((x1 - x0) - g * (n - 1)) / n.max(1);
@@ -1168,7 +1377,7 @@ impl Painter {
         // Applis qui émettent du son.
         if !s.apps.is_empty() {
             self.y += self.px(4.0);
-            self.caps_header("APPLIS QUI ÉMETTENT DU SON", "", x0, x1);
+            self.caps_header_icon(Some(glyph::APPS), "APPLIS QUI ÉMETTENT DU SON", "", x0, x1);
             let name_w = self.px(150.0);
             for a in &s.apps {
                 let h = self.text(
@@ -1220,9 +1429,26 @@ impl Painter {
 
         // Historique des changements de format (5 derniers).
         if !s.history.is_empty() {
-            self.caps_header("HISTORIQUE", "", x0, x1);
+            let summary = if self.open.history {
+                String::new()
+            } else {
+                // Replié : l'heure du dernier changement.
+                s.history
+                    .first()
+                    .map(|(t, _)| format!("DERNIER : {t}"))
+                    .unwrap_or_default()
+            };
+            self.fold_header(
+                Fold::History,
+                glyph::HISTORY,
+                "HISTORIQUE",
+                &summary,
+                x0,
+                x1,
+            );
             let tw = self.text_width("00:00:00", self.fonts.small) + self.px(10.0);
-            for (t, h) in s.history.iter().take(5) {
+            let n = if self.open.history { 5 } else { 0 };
+            for (t, h) in s.history.iter().take(n) {
                 self.text(
                     t,
                     self.fonts.small,
