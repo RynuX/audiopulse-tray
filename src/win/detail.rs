@@ -572,6 +572,28 @@ impl Painter {
         }
     }
 
+    /// Hauteur d'une ligne dans cette police.
+    fn text_height(&self, font: HFONT) -> i32 {
+        unsafe {
+            let old = SelectObject(self.dc, font.into());
+            let mut buf: Vec<u16> = "Ag".encode_utf16().collect();
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 10_000,
+                bottom: 100,
+            };
+            DrawTextW(
+                self.dc,
+                &mut buf,
+                &mut r,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+            r.bottom
+        }
+    }
+
     fn caps_header(&mut self, left: &str, right: &str, x0: i32, x1: i32) {
         let h = self.text(
             left,
@@ -876,12 +898,29 @@ impl Painter {
                     );
                     y += bh + p.px(5.0);
                 }
+                // Mention courte à droite du titre, sur la même ligne.
+                let mut tx1 = cx1;
+                if !st.aside.is_empty() {
+                    let aw = p.text_width(&st.aside, p.fonts.small);
+                    let th = p.text_height(p.fonts.title);
+                    let ah = p.text_height(p.fonts.small);
+                    p.text(
+                        &st.aside,
+                        p.fonts.small,
+                        C_MUTED,
+                        cx1 - aw,
+                        cx1,
+                        y + (th - ah).max(0) * 2 / 3,
+                        DT_RIGHT | DT_SINGLELINE,
+                    );
+                    tx1 = cx1 - aw - p.px(10.0);
+                }
                 y += p.text(
                     &st.title,
                     p.fonts.title,
                     C_TEXT,
                     cx0,
-                    cx1,
+                    tx1,
                     y,
                     DT_LEFT | DT_WORDBREAK,
                 );

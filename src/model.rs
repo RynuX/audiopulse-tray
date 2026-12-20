@@ -334,6 +334,8 @@ pub struct Stage {
     /// Nom du format en majuscules (badge typographique), si connu.
     pub codec_badge: Option<String>,
     pub title: String,
+    /// Mention courte alignée à droite du titre (« Mode partagé »).
+    pub aside: String,
     pub line: String,
     pub sub: String,
     /// Texte de la flèche qui mène à cette étape, et son ton.
