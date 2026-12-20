@@ -407,6 +407,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 step: "1 · Ce que joue l'app",
                 via: format!("{} ({})", s.status.player, s.status.via),
                 codec_badge: Some(format_name(&s.codec, s.immersive).to_uppercase()),
+                aside: String::new(),
                 title: format!("{}{}", format_name(&s.codec, s.immersive), layout),
                 line: line.join(" · "),
                 sub: sub.join(" · "),
@@ -454,6 +455,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                     "non exposé".into()
                 },
                 codec_badge: None,
+                aside: String::new(),
                 title,
                 line,
                 sub,
@@ -556,6 +558,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             step: "2 · Mixeur Windows",
             via: "WASAPI".into(),
             codec_badge: None,
+            aside: String::new(),
             title: if bitstream_confirmed {
                 "Contourné : sortie en mode exclusif".into()
             } else {
@@ -578,6 +581,11 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             step: "2 · Mixeur Windows",
             via: "WASAPI".into(),
             codec_badge: None,
+            aside: if exclusive_seen {
+                String::new()
+            } else {
+                "Mode partagé".into()
+            },
             title: mix.describe(),
             line: format!(
                 "{} canaux ({}) · {}",
@@ -588,7 +596,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             sub: if exclusive_seen {
                 "Sortie prise en mode exclusif par une appli".into()
             } else {
-                "Mode partagé".into()
+                String::new()
             },
             arrow: arrow2,
         });
@@ -640,6 +648,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         step: "3 · Sortie",
         via: "Périphérique".into(),
         codec_badge: None,
+        aside: String::new(),
         title: win.device_name.clone(),
         line: {
             let what = if declared_by_windows {
