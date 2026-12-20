@@ -41,25 +41,33 @@ pub fn pick<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
         .map(|(_, p)| p)
 }
 
+/// Lecteurs connus (exécutable en minuscules, nom affiché).
+const KNOWN: [(&str, &str); 13] = [
+    ("video.ui.exe", "Films & TV"),
+    ("microsoft.media.player.exe", "Lecteur multimédia"),
+    ("wmplayer.exe", "Windows Media Player"),
+    ("potplayermini64.exe", "PotPlayer"),
+    ("potplayermini.exe", "PotPlayer"),
+    ("mpv.exe", "mpv"),
+    ("kodi.exe", "Kodi"),
+    ("plex.exe", "Plex"),
+    ("plex htpc.exe", "Plex HTPC"),
+    ("kmplayer64x.exe", "KMPlayer"),
+    ("gom64.exe", "GOM Player"),
+    ("smplayer.exe", "SMPlayer"),
+    ("vlc.exe", "VLC"),
+];
+
+/// Exécutables des lecteurs sans collecteur dédié, à chercher quand Windows
+/// n'attribue le son à aucune appli.
+pub fn known_players() -> impl Iterator<Item = &'static str> {
+    KNOWN.iter().map(|(e, _)| *e).filter(|e| *e != "vlc.exe")
+}
+
 /// Nom lisible du lecteur d'après son exécutable.
 pub fn player_name(exe: &str) -> String {
     let lower = exe.to_lowercase();
-    let known = [
-        ("video.ui.exe", "Films & TV"),
-        ("microsoft.media.player.exe", "Lecteur multimédia"),
-        ("wmplayer.exe", "Windows Media Player"),
-        ("potplayermini64.exe", "PotPlayer"),
-        ("potplayermini.exe", "PotPlayer"),
-        ("mpv.exe", "mpv"),
-        ("kodi.exe", "Kodi"),
-        ("plex.exe", "Plex"),
-        ("plex htpc.exe", "Plex HTPC"),
-        ("kmplayer64x.exe", "KMPlayer"),
-        ("gom64.exe", "GOM Player"),
-        ("smplayer.exe", "SMPlayer"),
-        ("vlc.exe", "VLC"),
-    ];
-    known
+    KNOWN
         .iter()
         .find(|(e, _)| *e == lower)
         .map(|(_, n)| n.to_string())

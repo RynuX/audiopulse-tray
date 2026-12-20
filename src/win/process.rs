@@ -16,6 +16,12 @@ pub fn is_running(prefix: &str) -> bool {
 
 /// Nom du premier processus dont le nom commence par l'un des préfixes.
 pub fn running_name(prefixes: &[&str]) -> Option<String> {
+    running(prefixes).map(|(n, _)| n)
+}
+
+/// Nom (en minuscules) et PID du premier processus dont le nom commence par
+/// l'un des préfixes.
+pub fn running(prefixes: &[&str]) -> Option<(String, u32)> {
     let prefixes: Vec<String> = prefixes.iter().map(|p| p.to_lowercase()).collect();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -35,7 +41,7 @@ pub fn running_name(prefixes: &[&str]) -> Option<String> {
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
                 if prefixes.iter().any(|p| name.starts_with(p)) {
-                    found = Some(name);
+                    found = Some((name, entry.th32ProcessID));
                     break;
                 }
                 if Process32NextW(snap, &mut entry).is_err() {

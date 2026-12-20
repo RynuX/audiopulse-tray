@@ -468,11 +468,16 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                         _ => "Format d'origine inconnu : Windows ne le publie pas".to_string(),
                     };
                     (
-                        a.name.clone(),
+                        crate::openfile::player_name(&a.name),
                         line,
                         "Appli la plus forte en ce moment".to_string(),
                     )
                 }
+                None if win.peaks.iter().any(|p| *p > ACTIVE_THRESHOLD) => (
+                    "Appli non identifiée".to_string(),
+                    "Du son sort, mais Windows ne l'attribue à aucune appli".to_string(),
+                    String::new(),
+                ),
                 None => (
                     "Aucune appli n'émet de son".to_string(),
                     String::new(),

@@ -977,6 +977,7 @@ fn collector(
             let players = probe_players(
                 &cfg,
                 &win.apps,
+                win.peaks.iter().any(|p| *p > analysis::ACTIVE_THRESHOLD),
                 &mut media_cache,
                 &mut vlc_cache,
                 &mut open_cache,
@@ -1065,6 +1066,7 @@ type MediaCache = Option<(String, Result<media::MediaAudio, String>)>;
 fn probe_players(
     cfg: &Config,
     apps: &[crate::model::AppActivity],
+    sound: bool,
     cache: &mut MediaCache,
     vlc_cache: &mut MediaCache,
     open_cache: &mut OpenFileCache,
@@ -1091,7 +1093,7 @@ fn probe_players(
     let mut out: Vec<PlayerProbe> = order.into_iter().flatten().collect();
     // Autre lecteur (Films & TV, mpv…) : le fichier qu'il a ouvert, lu comme
     // MediaInfo. Passe devant s'il est l'appli qui sonne.
-    if let Some(p) = probe_open_file(cfg, apps, &out, open_cache) {
+    if let Some(p) = probe_open_file(cfg, apps, sound, &out, open_cache) {
         out.insert(0, p);
     }
     out
@@ -1109,32 +1111,43 @@ struct OpenFileCache {
 fn probe_open_file(
     cfg: &Config,
     apps: &[crate::model::AppActivity],
+    sound: bool,
     known: &[PlayerProbe],
     c: &mut OpenFileCache,
 ) -> Option<PlayerProbe> {
     if !cfg.mpc.read_files {
         return None;
     }
-    let app = apps
+    let loudest = apps
         .iter()
         .filter(|a| a.peak > analysis::ACTIVE_THRESHOLD)
-        .max_by(|a, b| a.peak.total_cmp(&b.peak))?;
-    let exe = app.name.to_lowercase();
-    if crate::activity::is_browser(&exe) || app.pid == 0 {
+        .max_by(|a, b| a.peak.total_cmp(&b.peak));
+    // Pas d'appli qui sonne, alors que du son sort : Windows ne l'attribue à
+    // personne (vieux Windows Media Player…). On cherche un lecteur connu.
+    let (exe, pid) = match loudest {
+        Some(a) => (a.name.clone(), a.pid),
+        None if sound => {
+            let names: Vec<&str> = openfile::known_players().collect();
+            process::running(&names)?
+        }
+        None => return None,
+    };
+    let exe_l = exe.to_lowercase();
+    if crate::activity::is_browser(&exe_l) || pid == 0 {
         return None;
     }
     // Déjà décrit par son propre collecteur (module VLC, interface MPC).
     let covered = known.iter().any(|p| match p {
-        PlayerProbe::Ok(st) => exe.starts_with(&st.exe_prefix.to_lowercase()),
+        PlayerProbe::Ok(st) => exe_l.starts_with(&st.exe_prefix.to_lowercase()),
         _ => false,
     });
     if covered {
         return None;
     }
-    let stale = c.pid != app.pid || c.at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+    let stale = c.pid != pid || c.at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
     if stale {
-        let files = openfiles::open_files(app.pid);
-        c.pid = app.pid;
+        let files = openfiles::open_files(pid);
+        c.pid = pid;
         c.at = Some(Instant::now());
         c.path = openfile::pick(files.iter().map(String::as_str)).map(str::to_string);
     }
@@ -1143,9 +1156,9 @@ fn probe_open_file(
         c.media = Some((path.clone(), media::inspect(std::path::Path::new(&path))));
     }
     match c.media.as_ref().map(|m| &m.1) {
-        Some(Ok(m)) => Some(PlayerProbe::Ok(openfile::status(&app.name, &path, m))),
+        Some(Ok(m)) => Some(PlayerProbe::Ok(openfile::status(&exe, &path, m))),
         Some(Err(e)) => Some(PlayerProbe::Err {
-            player: openfile::player_name(&app.name),
+            player: openfile::player_name(&exe),
             message: format!(
                 "fichier {} illisible : {e}",
                 path.rsplit('\\').next().unwrap_or(&path)
