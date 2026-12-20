@@ -14,6 +14,7 @@ mod history;
 mod media;
 mod model;
 mod mpc;
+mod openfile;
 mod surround;
 mod update;
 mod vlc;

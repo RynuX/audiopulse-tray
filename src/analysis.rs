@@ -68,11 +68,32 @@ fn names(bits: &[u32]) -> String {
         .join(", ")
 }
 
+/// Type de sortie : celui que déclare le pilote, sauf qu'un casque USB se
+/// déclare souvent « enceintes » (son pilote 7.1 l'expose ainsi). Le nom
+/// tranche alors.
+fn output_kind(win: &WindowsAudio) -> Option<String> {
+    let name = win.device_name.to_lowercase();
+    let headset_name = [
+        "casque",
+        "headset",
+        "headphone",
+        "écouteur",
+        "earbud",
+        "buds",
+    ]
+    .iter()
+    .any(|k| name.contains(k));
+    match win.output_kind.as_deref() {
+        None | Some("Enceintes") if headset_name => Some("Casque".into()),
+        k => k.map(str::to_string),
+    }
+}
+
 /// Casque réglé en 5.1/7.1 dans Windows : il n'a presque toujours que deux
 /// haut-parleurs, et son pilote (ou son logiciel) virtualise les canaux en
 /// son spatial pour deux oreilles.
 fn virtual_headset(win: &WindowsAudio, out_mask: u32) -> Option<String> {
-    let kind = win.output_kind.as_deref()?;
+    let kind = output_kind(win)?;
     if !kind.contains("asque") {
         return None;
     }
@@ -447,11 +468,16 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                         _ => "Format d'origine inconnu : Windows ne le publie pas".to_string(),
                     };
                     (
-                        a.name.clone(),
+                        crate::openfile::player_name(&a.name),
                         line,
                         "Appli la plus forte en ce moment".to_string(),
                     )
                 }
+                None if win.peaks.iter().any(|p| *p > ACTIVE_THRESHOLD) => (
+                    "Appli non identifiée".to_string(),
+                    "Du son sort, mais Windows ne l'attribue à aucune appli".to_string(),
+                    String::new(),
+                ),
                 None => (
                     "Aucune appli n'émet de son".to_string(),
                     String::new(),
@@ -663,10 +689,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
     };
     stages.push(Stage {
         step: "3 · Sortie",
-        via: win
-            .output_kind
-            .clone()
-            .unwrap_or_else(|| "Périphérique".into()),
+        via: output_kind(win).unwrap_or_else(|| "Périphérique".into()),
         codec_badge: None,
         aside: String::new(),
         title: win.device_name.clone(),
@@ -1720,6 +1743,22 @@ mod tests {
         w.output_kind = Some("Casque".into());
         let s = run(&cfg, &[], &w);
         assert!(!s.stages.last().unwrap().sub.contains("virtualisés"));
+    }
+
+    #[test]
+    fn usb_headset_declared_as_speakers() {
+        let cfg = Config::default();
+        let mut w = win(MASK_7_1, &[0.5; 8], &[("vlc.exe", 0.5)]);
+        w.output_kind = Some("Enceintes".into());
+        w.device_name = "Casque JBL Quantum 400 (JBL Quantum 400 Game)".into();
+        let s = run(&cfg, &[], &w);
+        assert_eq!(s.stages.last().unwrap().via, "Casque");
+        assert!(s
+            .stages
+            .last()
+            .unwrap()
+            .sub
+            .contains("Casque 7.1 : 8 canaux"));
     }
 
     #[test]

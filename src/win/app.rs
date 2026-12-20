@@ -9,7 +9,7 @@
 use super::detail::{self, Detail};
 use super::icon::{self, IconSpec};
 use super::util::{self, copy_wide, wide};
-use super::{process, wasapi::Wasapi};
+use super::{openfiles, process, wasapi::Wasapi};
 use crate::analysis::{self, Inputs, PlayerProbe};
 use crate::config::{self, Config, SourcePriority};
 use crate::history::Tracker;
@@ -18,7 +18,7 @@ use crate::model::{Snapshot, WindowsAudio};
 use crate::update::{self, Release};
 use crate::vlc;
 use crate::vlc_module;
-use crate::{media, mpc};
+use crate::{media, mpc, openfile};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -864,6 +864,7 @@ fn collector(
     let mut last_sound = Instant::now();
     let mut media_cache: MediaCache = None;
     let mut vlc_cache: MediaCache = None;
+    let mut open_cache = OpenFileCache::default();
     // Fichier en lecture par lecteur : un changement remet à zéro la mémoire
     // des canaux de ce lecteur.
     let mut last_titles: Vec<(String, Option<String>)> = Vec::new();
@@ -973,7 +974,14 @@ fn collector(
                 last_sound = Instant::now();
             }
 
-            let players = probe_players(&cfg, &mut media_cache, &mut vlc_cache);
+            let players = probe_players(
+                &cfg,
+                &win.apps,
+                win.peaks.iter().any(|p| *p > analysis::ACTIVE_THRESHOLD),
+                &mut media_cache,
+                &mut vlc_cache,
+                &mut open_cache,
+            );
             for p in &players {
                 if let PlayerProbe::Ok(st) = p {
                     let key = st.exe_prefix.clone();
@@ -1057,8 +1065,11 @@ type MediaCache = Option<(String, Result<media::MediaAudio, String>)>;
 /// Interroge les lecteurs lancés, dans l'ordre de priorité.
 fn probe_players(
     cfg: &Config,
+    apps: &[crate::model::AppActivity],
+    sound: bool,
     cache: &mut MediaCache,
     vlc_cache: &mut MediaCache,
+    open_cache: &mut OpenFileCache,
 ) -> Vec<PlayerProbe> {
     if cfg.ui.source_priority == SourcePriority::Windows {
         return Vec::new();
@@ -1079,7 +1090,83 @@ fn probe_players(
     } else {
         [vlc_probe, mpc_probe]
     };
-    order.into_iter().flatten().collect()
+    let mut out: Vec<PlayerProbe> = order.into_iter().flatten().collect();
+    // Autre lecteur (Films & TV, mpv…) : le fichier qu'il a ouvert, lu comme
+    // MediaInfo. Passe devant s'il est l'appli qui sonne.
+    if let Some(p) = probe_open_file(cfg, apps, sound, &out, open_cache) {
+        out.insert(0, p);
+    }
+    out
+}
+
+/// Fichier ouvert par l'appli la plus forte, relu toutes les 5 s au plus.
+#[derive(Default)]
+struct OpenFileCache {
+    pid: u32,
+    at: Option<Instant>,
+    path: Option<String>,
+    media: MediaCache,
+}
+
+fn probe_open_file(
+    cfg: &Config,
+    apps: &[crate::model::AppActivity],
+    sound: bool,
+    known: &[PlayerProbe],
+    c: &mut OpenFileCache,
+) -> Option<PlayerProbe> {
+    if !cfg.mpc.read_files {
+        return None;
+    }
+    let loudest = apps
+        .iter()
+        .filter(|a| a.peak > analysis::ACTIVE_THRESHOLD)
+        .max_by(|a, b| a.peak.total_cmp(&b.peak));
+    // Pas d'appli qui sonne, alors que du son sort : Windows ne l'attribue à
+    // personne (vieux Windows Media Player…). On cherche un lecteur connu.
+    let (exe, pid) = match loudest {
+        Some(a) => (a.name.clone(), a.pid),
+        None if sound => {
+            let names: Vec<&str> = openfile::known_players().collect();
+            process::running(&names)?
+        }
+        None => return None,
+    };
+    let exe_l = exe.to_lowercase();
+    if crate::activity::is_browser(&exe_l) || pid == 0 {
+        return None;
+    }
+    // Déjà décrit par son propre collecteur (module VLC, interface MPC).
+    let covered = known.iter().any(|p| match p {
+        PlayerProbe::Ok(st) => exe_l.starts_with(&st.exe_prefix.to_lowercase()),
+        _ => false,
+    });
+    if covered {
+        return None;
+    }
+    let stale = c.pid != pid || c.at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+    if stale {
+        let files = openfiles::open_files(pid);
+        c.pid = pid;
+        c.at = Some(Instant::now());
+        c.path = openfile::pick(files.iter().map(String::as_str)).map(str::to_string);
+    }
+    let path = c.path.clone()?;
+    if c.media.as_ref().map(|m| &m.0) != Some(&path) {
+        c.media = Some((path.clone(), media::inspect(std::path::Path::new(&path))));
+    }
+    match c.media.as_ref().map(|m| &m.1) {
+        Some(Ok(m)) => Some(PlayerProbe::Ok(openfile::status(&exe, &path, m))),
+        Some(Err(e)) => Some(PlayerProbe::Err {
+            player: openfile::player_name(&exe),
+            message: format!(
+                "fichier {} illisible : {e}",
+                path.rsplit('\\').next().unwrap_or(&path)
+            ),
+            hint: String::new(),
+        }),
+        None => None,
+    }
 }
 
 /// VLC : module (fichier local) d'abord, interface web seulement si un mot

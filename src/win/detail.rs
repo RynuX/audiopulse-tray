@@ -1248,12 +1248,6 @@ impl Painter {
             // Légende : seulement ce qui est à l'écran.
             let mut legend: Vec<&str> = Vec::new();
             let has = |f: &dyn Fn(&TileKind) -> bool| s.room.iter().any(|t| f(&t.kind));
-            if has(&|k| matches!(k, TileKind::Active)) {
-                legend.push("plein : actif");
-            }
-            if has(&|k| matches!(k, TileKind::Off)) {
-                legend.push("vide : muet");
-            }
             if has(&|k| matches!(k, TileKind::Merged(_))) {
                 legend.push("pointillé → fusionné dans");
             }
@@ -1263,16 +1257,19 @@ impl Painter {
             if has(&|k| matches!(k, TileKind::Void)) {
                 legend.push("rouge : sans enceinte");
             }
-            let lh = self.text(
-                &legend.join(" · "),
-                self.fonts.small,
-                C_MUTED,
-                x0,
-                x1,
-                self.y,
-                DT_LEFT | DT_WORDBREAK,
-            );
-            self.y += lh + gap;
+            if !legend.is_empty() {
+                let lh = self.text(
+                    &legend.join(" · "),
+                    self.fonts.small,
+                    C_MUTED,
+                    x0,
+                    x1,
+                    self.y,
+                    DT_LEFT | DT_WORDBREAK,
+                );
+                self.y += lh;
+            }
+            self.y += gap;
         }
 
         // Niveaux par canal.

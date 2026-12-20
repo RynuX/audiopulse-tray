@@ -401,7 +401,10 @@ fn read_spatial(device_id: &str) -> Option<Spatial> {
     } else if same(SpatialAudioFormatSubtype::DTSXForHomeTheater()) {
         ("DTS:X for Home Theater", SpatialRender::Encoded)
     } else {
-        ("Audio spatial", SpatialRender::Unknown)
+        (
+            "format tiers (logiciel du casque ou de la carte son)",
+            SpatialRender::Unknown,
+        )
     };
     Some(Spatial {
         name: name.to_string(),
