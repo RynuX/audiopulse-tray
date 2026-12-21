@@ -8,6 +8,7 @@
 
 use super::detail::{self, Detail};
 use super::icon::{self, IconSpec};
+use super::upmix_engine;
 use super::util::{self, copy_wide, wide};
 use super::{openfiles, process, wasapi::Wasapi};
 use crate::analysis::{self, Inputs, PlayerProbe};
@@ -16,6 +17,7 @@ use crate::history::Tracker;
 use crate::model::{PlayState, PlayerStatus};
 use crate::model::{Snapshot, WindowsAudio};
 use crate::update::{self, Release};
+use crate::upmix::Mode;
 use crate::vlc;
 use crate::vlc_module;
 use crate::{media, mpc, openfile};
@@ -57,6 +59,10 @@ const ID_AUTOSTART: usize = 122;
 const ID_ABOUT: usize = 123;
 const ID_VLC_MODULE: usize = 124;
 const ID_KEEP_AWAKE: usize = 125;
+const ID_UPMIX_OFF: usize = 140;
+const ID_UPMIX_X2: usize = 141;
+const ID_UPMIX_X3: usize = 142;
+const ID_UPMIX_HELP: usize = 143;
 const ID_UPDATE_INSTALL: usize = 130;
 const ID_UPDATE_CHECK: usize = 131;
 const ID_QUIT: usize = 199;
@@ -75,6 +81,8 @@ struct Shared {
     /// Dernier message du thread de mise à jour, affiché en notification.
     update_msg: Mutex<Option<(String, String)>>,
     updating: AtomicBool,
+    /// État de l'upmix Stéréo X2 / X3 (thread `upmix`).
+    upmix: upmix_engine::SharedStatus,
 }
 
 /// Ce que signale le thread de mise à jour.
@@ -177,6 +185,7 @@ pub fn run() {
             update: Mutex::new(None),
             update_msg: Mutex::new(None),
             updating: AtomicBool::new(false),
+            upmix: Default::default(),
         });
         let (tx, rx) = mpsc::channel();
         let worker = {
@@ -218,6 +227,13 @@ pub fn run() {
             let _ = std::thread::Builder::new()
                 .name("eveil".into())
                 .spawn(move || super::keepalive::run(path));
+            let path = with_app(|a| a.config_path.clone()).unwrap_or_default();
+            if let Some(shared) = shared_of_app() {
+                let status = shared.upmix.clone();
+                let _ = std::thread::Builder::new()
+                    .name("upmix".into())
+                    .spawn(move || upmix_engine::run(path, status));
+            }
         }
 
         let mut msg = MSG::default();
@@ -229,6 +245,8 @@ pub fn run() {
 
         if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
             app.remove_tray_icon();
+            // L'upmix tournait : la vraie sortie redevient celle par défaut.
+            upmix_engine::shutdown(&app.shared.upmix);
             let _ = app.tx.send(Cmd::Quit);
             if let Some(h) = app.worker.take() {
                 let _ = h.join();
@@ -633,7 +651,11 @@ fn show_menu() {
     }) else {
         return;
     };
-    let keep_awake = config::load_or_create(&path).0.output.keep_awake;
+    let menu_cfg = config::load_or_create(&path).0;
+    let keep_awake = menu_cfg.output.keep_awake;
+    let up_mode = Mode::parse(&menu_cfg.upmix.mode);
+    let up = with_app(|a| a.shared.upmix.lock().map(|u| u.clone()).unwrap_or_default())
+        .unwrap_or_default();
     let vlc_installed = vlc_module::installed();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -679,6 +701,62 @@ fn show_menu() {
             );
             let t = wide("Source prioritaire");
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+        }
+        // Upmix : n'existe que si la sortie a les enceintes pour (5.1 / 7.1).
+        if up.can_x2 || up.can_x3 || up.running != Mode::Off || up_mode != Mode::Off {
+            if let Ok(sub) = CreatePopupMenu() {
+                let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+                    let t = wide(text);
+                    let _ = AppendMenuW(sub, flags, id, PCWSTR(t.as_ptr()));
+                };
+                let check = |on: bool| {
+                    if on {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    }
+                };
+                item(check(up_mode == Mode::Off), ID_UPMIX_OFF, "Désactivé");
+                if up.can_x2 || up_mode == Mode::X2 {
+                    item(
+                        check(up_mode == Mode::X2),
+                        ID_UPMIX_X2,
+                        "Stéréo X2 : avant recopié à l'arrière (5.1)",
+                    );
+                }
+                if up.can_x3 || up_mode == Mode::X3 {
+                    item(
+                        check(up_mode == Mode::X3),
+                        ID_UPMIX_X3,
+                        "Stéréo X3 : avant recopié sur les côtés et l'arrière (7.1)",
+                    );
+                }
+                if !up.cable {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+                    item(
+                        MF_STRING | MF_GRAYED,
+                        0,
+                        "Nécessite une carte son virtuelle (VB-Cable)",
+                    );
+                    item(MF_STRING, ID_UPMIX_HELP, "Où trouver VB-Cable…");
+                } else if up_mode != Mode::Off && up.running == Mode::Off {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+                    let why = up
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "En attente : sortie incompatible".into());
+                    item(MF_STRING | MF_GRAYED, 0, &why);
+                } else if up.native {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+                    item(
+                        MF_STRING | MF_GRAYED,
+                        0,
+                        "Source multicanale : passée telle quelle",
+                    );
+                }
+                let t = wide("Upmix stéréo");
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+            }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(MF_STRING, ID_SETTINGS, "Paramètres… (config.toml)");
@@ -736,6 +814,22 @@ fn show_menu() {
                 w!("À propos d'AudioPulse Tray"),
                 MB_OK | MB_ICONINFORMATION,
             );
+        } else if matches!(id, ID_UPMIX_OFF | ID_UPMIX_X2 | ID_UPMIX_X3) {
+            let mode = match id {
+                ID_UPMIX_X2 => Mode::X2,
+                ID_UPMIX_X3 => Mode::X3,
+                _ => Mode::Off,
+            };
+            upmix_dialog(hwnd, &path, up_mode, mode);
+        } else if id == ID_UPMIX_HELP {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://vb-audio.com/Cable/"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
         } else if id == ID_KEEP_AWAKE {
             keep_awake_dialog(hwnd, &path, keep_awake);
         } else if id == ID_VLC_MODULE {
@@ -789,6 +883,57 @@ fn vlc_module_dialog(hwnd: HWND, installed: bool) {
         Err(e) => format!("Installation impossible : {e}"),
     };
     msgbox(&r, MB_OK | MB_ICONINFORMATION);
+}
+
+/// « 1,5 » pour -1.5 dB.
+fn db_label(db: f32) -> String {
+    format!("{}", -db).replace('.', ",")
+}
+
+/// Change le mode d'upmix ; explique le fonctionnement à la première
+/// activation. Appelé hors de l'emprunt de `APP` (boîte modale).
+fn upmix_dialog(hwnd: HWND, path: &std::path::Path, current: Mode, mode: Mode) {
+    if mode == current {
+        return;
+    }
+    let (mut cfg, _) = config::load_or_create(path);
+    if current == Mode::Off {
+        let what = match mode {
+            Mode::X3 => format!(
+                "Stéréo X3 : l'avant gauche/droite est recopié sur les côtés et l'arrière, \
+                 les six enceintes baissées de {} dB.",
+                db_label(cfg.upmix.x3_db)
+            ),
+            _ => format!(
+                "Stéréo X2 : l'avant gauche/droite est recopié à l'arrière, \
+                 les quatre enceintes baissées de {} dB.",
+                db_label(cfg.upmix.x2_db)
+            ),
+        };
+        let t = wide(&format!(
+            "{what}\n\n\
+             • La carte virtuelle « CABLE Input » devient la sortie par défaut de Windows : \
+             les applis y jouent, AudioPulse recopie les canaux et envoie le tout à ta vraie sortie.\n\
+             • Délai ajouté : environ 40 ms (sans effet sur un film, sensible dans un jeu nerveux).\n\
+             • Les graves vont aussi au caisson. Un film déjà en 5.1/7.1 passe tel quel.\n\
+             • Le volume de Windows reste le même curseur.\n\
+             • En désactivant (ou en quittant AudioPulse), ta sortie habituelle est rétablie.\n\n\
+             Activer ?"
+        ));
+        let r = unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                PCWSTR(t.as_ptr()),
+                w!("Upmix stéréo"),
+                MB_OKCANCEL | MB_ICONQUESTION,
+            )
+        };
+        if r != IDOK {
+            return;
+        }
+    }
+    cfg.upmix.mode = mode.key().into();
+    let _ = config::save(path, &cfg);
 }
 
 /// Active ou coupe le flux de silence, en expliquant à quoi il sert.
@@ -956,6 +1101,9 @@ fn collector(
             if wasapi.is_none() {
                 wasapi = Wasapi::new().ok();
             }
+            if let Some(w) = wasapi.as_mut() {
+                w.route = shared.upmix.lock().ok().and_then(|u| u.route.clone());
+            }
             let win = match wasapi.as_mut() {
                 Some(w) => {
                     w.refresh_device();
@@ -997,7 +1145,11 @@ fn collector(
                     let multi = w.mix.as_ref().is_some_and(|m| m.channels > 2);
                     let silent_long =
                         last_sound.elapsed() > Duration::from_secs(cfg.ui.silence_after_s);
-                    w.set_loopback(cfg.analysis.loopback && multi && !silent_long);
+                    // Pendant l'upmix, la recopie des canaux est voulue : rien
+                    // à signaler comme faux surround.
+                    w.set_loopback(
+                        cfg.analysis.loopback && multi && !silent_long && w.route.is_none(),
+                    );
                     WindowsAudio {
                         device_name: w.device_name.clone(),
                         device_id: w.device_id.clone(),

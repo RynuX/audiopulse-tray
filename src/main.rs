@@ -17,6 +17,7 @@ mod mpc;
 mod openfile;
 mod surround;
 mod update;
+mod upmix;
 mod vlc;
 mod vlc_module;
 

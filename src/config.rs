@@ -15,7 +15,32 @@ pub struct Config {
     pub ui: UiConfig,
     pub analysis: AnalysisConfig,
     pub output: OutputConfig,
+    pub upmix: UpmixConfig,
     pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpmixConfig {
+    /// "off" | "x2" | "x3".
+    pub mode: String,
+    pub x2_db: f32,
+    pub x3_db: f32,
+    pub lfe: bool,
+    /// Vraie sortie pendant l'upmix (géré par AudioPulse).
+    pub device: String,
+}
+
+impl Default for UpmixConfig {
+    fn default() -> Self {
+        UpmixConfig {
+            mode: "off".into(),
+            x2_db: -1.5,
+            x3_db: -2.5,
+            lfe: true,
+            device: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -115,6 +140,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             analysis: AnalysisConfig::default(),
             output: OutputConfig::default(),
+            upmix: UpmixConfig::default(),
             update: UpdateConfig::default(),
         }
     }
@@ -150,6 +176,16 @@ impl Config {
         self.vlc.timeout_ms = self.vlc.timeout_ms.clamp(50, 2_000);
         self.mpc.timeout_ms = self.mpc.timeout_ms.clamp(50, 2_000);
         self.ui.silence_after_s = self.ui.silence_after_s.clamp(1, 600);
+        let db = |v: f32| {
+            if v.is_finite() {
+                v.clamp(-12.0, 0.0)
+            } else {
+                0.0
+            }
+        };
+        self.upmix.x2_db = db(self.upmix.x2_db);
+        self.upmix.x3_db = db(self.upmix.x3_db);
+        self.upmix.mode = crate::upmix::Mode::parse(&self.upmix.mode).key().into();
         self
     }
 
@@ -228,6 +264,23 @@ loopback = {loopback}
 # mettre en veille. Une appli en mode exclusif (bitstream) reste prioritaire.
 keep_awake = {keep_awake}
 
+[upmix]
+# Stéréo X2 / X3 : la stéréo recopiée sur les enceintes arrière (X2, 5.1) ou
+# sur les côtés et l'arrière (X3, 7.1). Le plus simple : menu « Upmix stéréo ».
+# Nécessite une carte son virtuelle (VB-Cable) : pendant l'upmix, elle devient
+# la sortie par défaut de Windows, AudioPulse la lit, recopie les canaux et
+# envoie le résultat à la vraie sortie (environ 40 ms de délai).
+# Une source déjà multicanale (film 5.1) passe telle quelle.
+# "off" | "x2" | "x3"
+mode = "{up_mode}"
+# Baisse des enceintes principales pour compenser les enceintes en plus (dB).
+x2_db = {x2_db:?}
+x3_db = {x3_db:?}
+# Envoie les graves de la stéréo (sous 120 Hz) au caisson.
+lfe = {up_lfe}
+# Vraie sortie pendant l'upmix, gérée par AudioPulse : ne pas modifier.
+device = "{up_dev}"
+
 [update]
 # Regarde une fois par jour sur GitHub si une nouvelle version existe
 # (une requête vers api.github.com, rien d'autre n'est envoyé).
@@ -251,6 +304,11 @@ check = {update_check}
             update_check = self.update.check,
             loopback = self.analysis.loopback,
             keep_awake = self.output.keep_awake,
+            up_mode = esc(&self.upmix.mode),
+            x2_db = self.upmix.x2_db,
+            x3_db = self.upmix.x3_db,
+            up_lfe = self.upmix.lfe,
+            up_dev = esc(&self.upmix.device),
         )
     }
 }
@@ -309,6 +367,10 @@ mod tests {
         c.ui.notifications = false;
         c.analysis.loopback = false;
         c.output.keep_awake = true;
+        c.upmix.mode = "x3".into();
+        c.upmix.x2_db = -3.0;
+        c.upmix.lfe = false;
+        c.upmix.device = "{0.0.0.00000000}.{abc}".into();
         let back = Config::parse(&c.to_toml()).unwrap();
         assert_eq!(back, c);
     }
