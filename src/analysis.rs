@@ -587,6 +587,27 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
             }
         }
     }
+    // Source inconnue (navigateur, jeu) mais canaux de l'appli mesurés :
+    // Windows place ses canaux tels quels dans le mixeur flottant (une
+    // stéréo reste sur FL, FR d'un 5.1/7.1), sans perte, sauf upmix vu.
+    if source.is_none() && !bitstream && focus_levels.is_some() && app_mask != 0 {
+        if let Some((from, to)) = &upmix {
+            let how = upmix_how
+                .as_ref()
+                .map(|h| format!(" ({h})"))
+                .unwrap_or_default();
+            arrow2.push((format!("Upmix {from} → {to}{how}"), Tone::Info));
+        } else {
+            let l = Layout::from_mask(app_mask).label();
+            let pos = channels::positions(app_mask);
+            let placed = if pos.len() <= 2 {
+                format!("{l} → {}", names(&pos))
+            } else {
+                format!("{l} : canaux à leur place")
+            };
+            arrow2.push((format!("{placed} | Sans perte"), Tone::Ok));
+        }
+    }
     // Une étiquette par info : « VLC : downmix 7.1 → 5.1 », « SL → BL »…
     let labels2: Vec<(String, Tone)> = arrow2
         .iter()
@@ -1880,5 +1901,24 @@ mod tests {
                 "Canaux inchangés"
             ]
         );
+    }
+
+    #[test]
+    fn browser_stereo_on_five_one_is_lossless() {
+        let cfg = Config::default();
+        let w = with_channels(
+            win(
+                MASK_5_1,
+                &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+                &[("chrome.exe", 0.5)],
+            ),
+            "chrome.exe",
+            &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+        );
+        let s = run(&cfg, &[], &w);
+        let (_, tone) = s.stages[1].arrow.as_ref().expect("trait 1 → 2");
+        assert_eq!(*tone, Tone::Ok);
+        let l: Vec<&str> = s.stages[1].labels.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(l, ["2.0 → FL, FR", "Sans perte"]);
     }
 }
