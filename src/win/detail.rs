@@ -750,6 +750,23 @@ impl Painter {
         }
     }
 
+    /// Hauteur qu'occuperait `text` sur `width` pixels, sans dessiner.
+    fn text_extent(&self, text: &str, font: HFONT, width: i32, flags: DRAW_TEXT_FORMAT) -> i32 {
+        unsafe {
+            let old = SelectObject(self.dc, font.into());
+            let mut buf: Vec<u16> = text.encode_utf16().collect();
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: 10_000,
+            };
+            DrawTextW(self.dc, &mut buf, &mut r, flags | DT_CALCRECT | DT_NOPREFIX);
+            SelectObject(self.dc, old);
+            r.bottom - r.top
+        }
+    }
+
     fn text_width(&self, text: &str, font: HFONT) -> i32 {
         unsafe {
             let old = SelectObject(self.dc, font.into());
@@ -1128,13 +1145,19 @@ impl Painter {
     }
 
     /// Étiquette d'état (aplat + texte) ; renvoie sa largeur et sa hauteur.
+    /// Trop longue pour `max_w`, elle passe à la ligne au lieu d'être coupée.
     fn pill(&self, text: &str, tone: Tone, x: i32, y: i32, max_w: i32) -> (i32, i32) {
         let padx = self.px(7.0);
         let pady = self.px(3.0);
-        let tw = self
-            .text_width(text, self.fonts.small)
-            .min(max_w - 2 * padx);
-        let th = self.text_height(self.fonts.small);
+        let avail = (max_w - 2 * padx).max(self.px(40.0));
+        let full = self.text_width(text, self.fonts.small);
+        let (tw, flags) = if full <= avail {
+            (full, DT_LEFT | DT_SINGLELINE)
+        } else {
+            (avail, DT_LEFT | DT_WORDBREAK)
+        };
+        // Mesure sans dessiner : le fond doit précéder le texte.
+        let th = self.text_extent(text, self.fonts.small, tw, flags);
         let (w, h) = (tw + 2 * padx, th + 2 * pady);
         let (bg, border) = tone_bg(tone);
         self.round_rect(
@@ -1153,9 +1176,9 @@ impl Painter {
             self.fonts.small,
             tone_color(tone),
             x + padx,
-            x + w - padx,
+            x + padx + tw,
             y + pady,
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            flags,
         );
         (w, h)
     }
