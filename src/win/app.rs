@@ -56,6 +56,7 @@ const ID_SOUND: usize = 121;
 const ID_AUTOSTART: usize = 122;
 const ID_ABOUT: usize = 123;
 const ID_VLC_MODULE: usize = 124;
+const ID_KEEP_AWAKE: usize = 125;
 const ID_UPDATE_INSTALL: usize = 130;
 const ID_UPDATE_CHECK: usize = 131;
 const ID_QUIT: usize = 199;
@@ -213,6 +214,10 @@ pub fn run() {
                     .name("maj".into())
                     .spawn(move || update_checker(hwnd_raw, shared, path));
             }
+            let path = with_app(|a| a.config_path.clone()).unwrap_or_default();
+            let _ = std::thread::Builder::new()
+                .name("eveil".into())
+                .spawn(move || super::keepalive::run(path));
         }
 
         let mut msg = MSG::default();
@@ -614,7 +619,7 @@ impl App {
 /// et `MessageBoxW` font tourner leur propre boucle de messages, et les mises
 /// à jour de l'icône doivent continuer pendant ce temps.
 fn show_menu() {
-    let Some((hwnd, header, prio, upd, updating)) = with_app(|a| {
+    let Some((hwnd, header, prio, upd, updating, path)) = with_app(|a| {
         let header = a
             .shared
             .snapshot
@@ -624,10 +629,11 @@ fn show_menu() {
         let prio = a.shared.priority.lock().map(|p| *p).unwrap_or_default();
         let upd = a.shared.update.lock().ok().and_then(|u| u.clone());
         let updating = a.shared.updating.load(Ordering::SeqCst);
-        (a.hwnd, header, prio, upd, updating)
+        (a.hwnd, header, prio, upd, updating, a.config_path.clone())
     }) else {
         return;
     };
+    let keep_awake = config::load_or_create(&path).0.output.keep_awake;
     let vlc_installed = vlc_module::installed();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -692,6 +698,15 @@ fn show_menu() {
                 "Installer le module VLC (piste exacte)"
             },
         );
+        add(
+            if keep_awake {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            ID_KEEP_AWAKE,
+            "Garder la sortie numérique éveillée",
+        );
         add(MF_STRING, ID_UPDATE_CHECK, "Rechercher une mise à jour");
         add(MF_STRING, ID_ABOUT, "À propos et mentions légales");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -721,6 +736,8 @@ fn show_menu() {
                 w!("À propos d'AudioPulse Tray"),
                 MB_OK | MB_ICONINFORMATION,
             );
+        } else if id == ID_KEEP_AWAKE {
+            keep_awake_dialog(hwnd, &path, keep_awake);
         } else if id == ID_VLC_MODULE {
             vlc_module_dialog(hwnd, vlc_installed);
             with_app(|a| {
@@ -772,6 +789,38 @@ fn vlc_module_dialog(hwnd: HWND, installed: bool) {
         Err(e) => format!("Installation impossible : {e}"),
     };
     msgbox(&r, MB_OK | MB_ICONINFORMATION);
+}
+
+/// Active ou coupe le flux de silence, en expliquant à quoi il sert.
+/// Appelé hors de l'emprunt de `APP` (boîte de dialogue modale).
+fn keep_awake_dialog(hwnd: HWND, path: &std::path::Path, on: bool) {
+    let (mut cfg, _) = config::load_or_create(path);
+    if !on {
+        let t = wide(
+            "Activer « Garder la sortie numérique éveillée » ?\n\n\
+             Sans son, Windows coupe le signal numérique (S/PDIF optique ou coaxial, HDMI). \
+             Au son suivant, l'ampli ou le décodeur doit se recaler et reste muet un instant : \
+             le début des notifications est coupé.\n\n\
+             • AudioPulse envoie en continu du silence (inaudible) sur la sortie par défaut, \
+             seulement quand elle est numérique.\n\
+             • Le flux est lâché après 10 min sans clavier ni souris, pour que le PC puisse se mettre en veille.\n\
+             • Une appli en mode exclusif (bitstream Dolby/DTS) reste prioritaire.\n\
+             • Coût négligeable : aucun calcul, Windows gère le silence.",
+        );
+        let r = unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                PCWSTR(t.as_ptr()),
+                w!("Sortie numérique"),
+                MB_OKCANCEL | MB_ICONQUESTION,
+            )
+        };
+        if r != IDOK {
+            return;
+        }
+    }
+    cfg.output.keep_awake = !on;
+    let _ = config::save(path, &cfg);
 }
 
 fn about_text() -> String {
