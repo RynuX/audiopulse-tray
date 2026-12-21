@@ -14,7 +14,16 @@ pub struct Config {
     pub mpc: MpcConfig,
     pub ui: UiConfig,
     pub analysis: AnalysisConfig,
+    pub output: OutputConfig,
     pub update: UpdateConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OutputConfig {
+    /// Flux de silence permanent sur une sortie numérique (S/PDIF, HDMI)
+    /// pour que l'ampli ne coupe pas le début des sons.
+    pub keep_awake: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,6 +114,7 @@ impl Default for Config {
             mpc: MpcConfig::default(),
             ui: UiConfig::default(),
             analysis: AnalysisConfig::default(),
+            output: OutputConfig::default(),
             update: UpdateConfig::default(),
         }
     }
@@ -208,6 +218,16 @@ notifications = {notif}
 # Ne tourne que quand du son sort sur plus de deux canaux.
 loopback = {loopback}
 
+[output]
+# Garder la sortie numérique éveillée (S/PDIF optique ou coaxial, HDMI).
+# Sans son, Windows coupe le signal numérique ; au son suivant, l'ampli ou le
+# décodeur doit se recaler et reste muet un instant : le début des
+# notifications est mangé. Avec true, AudioPulse envoie en continu du silence
+# (des zéros, inaudibles) sur la sortie par défaut quand elle est numérique.
+# Le flux est lâché après 10 min sans clavier ni souris pour laisser le PC se
+# mettre en veille. Une appli en mode exclusif (bitstream) reste prioritaire.
+keep_awake = {keep_awake}
+
 [update]
 # Regarde une fois par jour sur GitHub si une nouvelle version existe
 # (une requête vers api.github.com, rien d'autre n'est envoyé).
@@ -230,6 +250,7 @@ check = {update_check}
             silence = self.ui.silence_after_s,
             update_check = self.update.check,
             loopback = self.analysis.loopback,
+            keep_awake = self.output.keep_awake,
         )
     }
 }
@@ -287,6 +308,7 @@ mod tests {
         c.mpc.read_files = false;
         c.ui.notifications = false;
         c.analysis.loopback = false;
+        c.output.keep_awake = true;
         let back = Config::parse(&c.to_toml()).unwrap();
         assert_eq!(back, c);
     }

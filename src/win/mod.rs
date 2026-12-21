@@ -3,6 +3,7 @@
 pub mod app;
 mod detail;
 mod icon;
+mod keepalive;
 mod loopback;
 mod openfiles;
 mod process;
