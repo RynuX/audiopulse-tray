@@ -6,6 +6,8 @@ mod icon;
 mod keepalive;
 mod loopback;
 mod openfiles;
+mod policy;
 mod process;
+pub mod upmix_engine;
 mod util;
 mod wasapi;

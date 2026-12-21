@@ -78,6 +78,13 @@ Il est relu automatiquement à chaque enregistrement.
 - `[output] keep_awake = true` (ou menu **Garder la sortie numérique éveillée**) : envoie du silence
   en continu sur une sortie numérique (S/PDIF, HDMI) pour que l'ampli ne coupe pas le début des sons
   (notifications). Lâché après 10 min sans clavier ni souris pour laisser le PC se mettre en veille.
+- `[upmix] mode = "x2"` ou `"x3"` (ou menu **Upmix stéréo**) : la stéréo recopiée sur les enceintes
+  arrière (X2, 5.1) ou sur les côtés et l'arrière (X3, 7.1), enceintes principales baissées de
+  `x2_db` / `x3_db` (-1,5 / -2,5 dB par défaut), graves envoyés au caisson (`lfe`). Le menu ne propose
+  que ce que ta sortie permet. Nécessite [VB-Cable](https://vb-audio.com/Cable/) : pendant l'upmix,
+  « CABLE Input » devient la sortie par défaut, AudioPulse la relit et envoie le résultat à ta vraie
+  sortie (environ 40 ms de délai). Une source déjà multicanale passe telle quelle. Ta sortie habituelle
+  est rétablie quand tu désactives ou quittes.
 - `[update] check = false` pour ne pas vérifier les mises à jour (une requête par jour vers api.github.com).
 - `[ui] notifications = false` pour couper les notifications (elles respectent le mode Ne pas déranger).
 

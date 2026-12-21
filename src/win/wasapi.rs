@@ -64,6 +64,11 @@ pub struct Wasapi {
     loopback_retry: Option<Instant>,
     spatial: Option<Spatial>,
     spatial_at: Option<Instant>,
+    /// Upmix en cours : (vraie sortie, carte virtuelle). On suit alors la
+    /// vraie sortie, et les applis sur la carte virtuelle où elles jouent.
+    pub route: Option<(String, String)>,
+    route_key: String,
+    session_dev: Option<IMMDevice>,
 }
 
 impl Wasapi {
@@ -87,6 +92,9 @@ impl Wasapi {
             loopback_retry: None,
             spatial: None,
             spatial_at: None,
+            route: None,
+            route_key: String::new(),
+            session_dev: None,
         };
         w.refresh_device();
         Ok(w)
@@ -95,10 +103,14 @@ impl Wasapi {
     /// Suit le périphérique par défaut (casque branché, TV allumée…).
     /// Ne rouvre les interfaces que si l'ID a changé ou après une erreur.
     pub fn refresh_device(&mut self) {
-        let default = unsafe {
-            self.enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        let default = match &self.route {
+            Some((real, _)) => unsafe { self.enumerator.GetDevice(&HSTRING::from(real)) },
+            None => unsafe {
+                self.enumerator
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            },
         };
+        let route_key = self.route.as_ref().map(|r| r.1.clone()).unwrap_or_default();
         let dev = match default {
             Ok(d) => d,
             Err(e) => {
@@ -121,7 +133,11 @@ impl Wasapi {
             })
             .unwrap_or_default();
 
-        if id == self.device_id && self.device.is_some() && self.error.is_none() {
+        if id == self.device_id
+            && route_key == self.route_key
+            && self.device.is_some()
+            && self.error.is_none()
+        {
             // Le format de mix peut changer sans changer d'ID (Paramètres son).
             if let Some(fmt) = read_mix_format(&dev) {
                 if self.mix.as_ref() != Some(&fmt) {
@@ -137,6 +153,10 @@ impl Wasapi {
         }
 
         self.error = None;
+        self.session_dev = (!route_key.is_empty())
+            .then(|| unsafe { self.enumerator.GetDevice(&HSTRING::from(&route_key)) }.ok())
+            .flatten();
+        self.route_key = route_key;
         self.loopback = None;
         self.loopback_retry = None;
         self.spatial_at = None;
@@ -163,7 +183,10 @@ impl Wasapi {
 
     /// Relit la liste des sessions audio (une par appli qui a ouvert la sortie).
     pub fn refresh_sessions(&mut self) {
-        let Some(dev) = &self.device else { return };
+        let routed = self.session_dev.is_some();
+        let Some(dev) = self.session_dev.as_ref().or(self.device.as_ref()) else {
+            return;
+        };
         let mgr: IAudioSessionManager2 = match unsafe { dev.Activate(CLSCTX_ALL, None) } {
             Ok(m) => m,
             Err(_) => return,
@@ -208,7 +231,13 @@ impl Wasapi {
             let peak = prev.map(|s| s.peak).unwrap_or(0.0);
             // Le vumètre d'une session suit le format du mixeur : un niveau
             // par canal de sortie, pour cette appli seulement.
-            let n = unsafe { meter.GetMeteringChannelCount() }.unwrap_or(0) as usize;
+            // Pendant l'upmix, l'appli joue sur la carte virtuelle : ses
+            // canaux ne sont pas ceux de la sortie, on ne garde que son niveau.
+            let n = if routed {
+                0
+            } else {
+                unsafe { meter.GetMeteringChannelCount() }.unwrap_or(0) as usize
+            };
             let chan = match prev {
                 Some(p) if p.chan.len() == n => p.chan.clone(),
                 _ => vec![0.0; n],
