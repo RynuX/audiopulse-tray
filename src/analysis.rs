@@ -429,12 +429,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 line.push(format!("{d} bits"));
             }
             let mut sub = Vec::new();
-            if let Some(l) = &s.language {
-                sub.push(format!("Piste « {l} »"));
-            }
-            if let Some(n) = &s.status.track_note {
-                sub.push(n.clone());
-            }
+            // La piste jouée est dans « Pistes audio du média » : pas ici.
             if s.status.state == PlayState::Paused {
                 sub.push("en pause".into());
             }
@@ -585,10 +580,10 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
                 // 32 bits (24 bits de mantisse) : pas de perte.
                 let text = match (source.as_ref().and_then(|s| s.bit_depth), mix.float) {
                     (Some(b), true) if b <= 24 => format!(
-                        "Décodé en PCM {b} bits → flottant {} bits, sans perte, canaux inchangés",
+                        "Décodé en PCM {b} bits → flottant {} bits | Sans perte | Canaux inchangés",
                         mix.bits
                     ),
-                    _ => "Décodé en PCM, canaux inchangés".to_string(),
+                    _ => "Décodé en PCM | Canaux inchangés".to_string(),
                 };
                 arrow2.push((text, Tone::Ok));
             }
@@ -677,29 +672,35 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         if d.bits == mix.bits && d.float == mix.float && d.sample_rate == mix.sample_rate {
             return None;
         }
-        let mut parts: Vec<String> = Vec::new();
+        // Une info par partie ; une source arrondie est une perte (orange).
+        let mut parts: Vec<(String, Tone)> = Vec::new();
         if d.bits != mix.bits || d.float != mix.float {
-            let mut t = format!(
-                "{} {} bits → {} {} bits",
-                if mix.float { "Flottant" } else { "Entier" },
-                mix.bits,
-                if d.float { "flottant" } else { "entier" },
-                d.bits
-            );
+            parts.push((
+                format!(
+                    "{} {} bits → {} {} bits",
+                    if mix.float { "Flottant" } else { "Entier" },
+                    mix.bits,
+                    if d.float { "flottant" } else { "entier" },
+                    d.bits
+                ),
+                Tone::Ok,
+            ));
             let src_bits = source.as_ref().and_then(|s| s.bit_depth);
             if !d.float {
                 match src_bits {
                     Some(b) if b <= d.bits as u32 => {
-                        t.push_str(&format!(", sans perte pour une source {b} bits"))
+                        parts.push((format!("Sans perte pour une source {b} bits"), Tone::Ok))
                     }
-                    Some(b) => t.push_str(&format!(", source {b} bits arrondie")),
+                    Some(b) => parts.push((format!("Source {b} bits arrondie"), Tone::Warn)),
                     None => {}
                 }
             }
-            parts.push(t);
         }
         if d.sample_rate != mix.sample_rate {
-            parts.push(format!("{} → {}", khz(mix.sample_rate), khz(d.sample_rate)));
+            parts.push((
+                format!("{} → {}", khz(mix.sample_rate), khz(d.sample_rate)),
+                Tone::Ok,
+            ));
         }
         Some(parts)
     });
@@ -707,15 +708,26 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         Some(("Décodé par l'ampli".to_string(), Tone::Bitstream))
     } else if !void.is_empty() {
         Some((format!("{} canaux sans enceinte", void.len()), Tone::Bad))
-    } else if let Some(c) = &conversion {
-        Some((c.join(" · "), Tone::Ok))
+    } else if let Some(c) = conversion.as_ref().filter(|c| !c.is_empty()) {
+        let tone = c
+            .iter()
+            .map(|p| p.1)
+            .max_by_key(|t| tone_rank(*t))
+            .unwrap_or(Tone::Ok);
+        Some((
+            c.iter()
+                .map(|p| p.0.as_str())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            tone,
+        ))
     } else {
         Some(("Envoyé tel quel".to_string(), Tone::Ok))
     };
     // Une étiquette par conversion (bits, fréquence).
     let labels3: Vec<(String, Tone)> = match (&arrow3, &conversion) {
-        (Some((_, Tone::Ok)), Some(parts)) if !bitstream && void.is_empty() => {
-            parts.iter().map(|p| (p.clone(), Tone::Ok)).collect()
+        (Some(_), Some(parts)) if !bitstream && void.is_empty() && !parts.is_empty() => {
+            parts.clone()
         }
         (Some((t, tone)), _) => vec![(t.clone(), *tone)],
         _ => Vec::new(),
@@ -1256,11 +1268,11 @@ mod tests {
         let s = run(&cfg, &v, &w);
         assert_eq!(
             s.stages[1].arrow.as_ref().unwrap().0,
-            "Décodé en PCM 16 bits → flottant 32 bits, sans perte, canaux inchangés"
+            "Décodé en PCM 16 bits → flottant 32 bits | Sans perte | Canaux inchangés"
         );
         assert_eq!(
             s.stages[2].arrow.as_ref().unwrap().0,
-            "Flottant 32 bits → entier 24 bits, sans perte pour une source 16 bits"
+            "Flottant 32 bits → entier 24 bits · Sans perte pour une source 16 bits"
         );
         assert_eq!(
             s.stages[2].sub,
@@ -1830,5 +1842,45 @@ mod tests {
         assert_eq!(st.labels[1].0, "48 kHz → 44,1 kHz");
         assert_eq!(st.via, "HDMI");
         assert_eq!(st.icon, StageIcon::Port(Port::Hdmi));
+    }
+
+    #[test]
+    fn rounded_source_is_a_loss_and_track_not_in_stage_one() {
+        let cfg = Config::default();
+        let mut v = vlc(Codec::DtsHdMa, MASK_5_1, 48000);
+        if let PlayerProbe::Ok(st) = &mut v[0] {
+            st.audio[0].bit_depth = Some(24);
+            st.track_note = Some("piste 1 sur 5".into());
+        }
+        let mut w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]);
+        w.device_format = Some(SampleFormat {
+            channel_mask: MASK_5_1,
+            channels: 6,
+            sample_rate: 48000,
+            bits: 16,
+            float: false,
+        });
+        let s = run(&cfg, &v, &w);
+        assert!(
+            !s.stages[0].sub.contains("piste 1 sur 5"),
+            "{}",
+            s.stages[0].sub
+        );
+        let labels = &s.stages[2].labels;
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(
+            labels[1],
+            ("Source 24 bits arrondie".to_string(), Tone::Warn)
+        );
+        assert_eq!(s.stages[2].arrow.as_ref().unwrap().1, Tone::Warn);
+        let l2: Vec<&str> = s.stages[1].labels.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(
+            l2,
+            [
+                "Décodé en PCM 24 bits → flottant 32 bits",
+                "Sans perte",
+                "Canaux inchangés"
+            ]
+        );
     }
 }
