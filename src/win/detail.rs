@@ -513,7 +513,9 @@ const C_TEXT: COLORREF = rgb(0xf3, 0xf5, 0xf9);
 const C_TEXT2: COLORREF = rgb(0xe2, 0xe7, 0xef);
 const C_MUTED: COLORREF = rgb(0xa0, 0xa8, 0xb8);
 const C_BAR_BG: COLORREF = rgb(0x15, 0x19, 0x25);
-const C_BAR: COLORREF = rgb(0xe9, 0xed, 0xf4);
+/// Niveaux (vumètres, plan, applis) : bleu néon, pour qu'ils se lisent
+/// comme actifs.
+const C_BAR: COLORREF = rgb(0x38, 0xb6, 0xff);
 const C_VIOLET: COLORREF = rgb(0x9b, 0x4d, 0xff);
 const C_ORANGE: COLORREF = rgb(0xff, 0x7a, 0x1a);
 
@@ -946,7 +948,7 @@ impl Painter {
             let name = channels::short_name(t.bit);
             let (fill, border, text, label) = match &t.kind {
                 TileKind::Active => (
-                    blend(C_CARD, C_BAR, 0.12 + 0.33 * frac),
+                    blend(C_CARD, C_BAR, 0.20 + 0.45 * frac),
                     None,
                     C_TEXT,
                     name.to_string(),
