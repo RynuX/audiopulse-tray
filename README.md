@@ -75,6 +75,9 @@ Il est relu automatiquement à chaque enregistrement.
   Son › ton périphérique › **Configurer**). Windows ne sait pas ce qui est branché derrière un ampli :
   si tu n'as jamais passé cet assistant, il suppose autant d'enceintes que de canaux.
 - `[analysis] loopback = false` pour ne pas écouter la sortie (détection du faux surround).
+- `[output] keep_awake = true` (ou menu **Garder la sortie numérique éveillée**) : envoie du silence
+  en continu sur une sortie numérique (S/PDIF, HDMI) pour que l'ampli ne coupe pas le début des sons
+  (notifications). Lâché après 10 min sans clavier ni souris pour laisser le PC se mettre en veille.
 - `[update] check = false` pour ne pas vérifier les mises à jour (une requête par jour vers api.github.com).
 - `[ui] notifications = false` pour couper les notifications (elles respectent le mode Ne pas déranger).
 

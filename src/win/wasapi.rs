@@ -417,7 +417,7 @@ fn read_spatial(device_id: &str) -> Option<Spatial> {
     })
 }
 
-fn friendly_name(dev: &IMMDevice) -> Option<String> {
+pub(super) fn friendly_name(dev: &IMMDevice) -> Option<String> {
     unsafe {
         let store = dev.OpenPropertyStore(STGM_READ).ok()?;
         let pv = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
@@ -462,7 +462,7 @@ fn prop_string(dev: &IMMDevice, key: &windows::Win32::Foundation::PROPERTYKEY) -
 
 /// Prise de la sortie : le bus (USB, Bluetooth) d'après l'énumérateur du
 /// pilote, sinon le type de prise publié par le pilote (JackSubType).
-fn port(dev: &IMMDevice) -> Option<Port> {
+pub(super) fn port(dev: &IMMDevice) -> Option<Port> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_EnumeratorName;
     use windows::Win32::Media::Audio::PKEY_AudioEndpoint_JackSubType;
     use windows::Win32::Media::KernelStreaming::{
