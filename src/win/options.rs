@@ -4,25 +4,28 @@
 //! aussitôt : il n'y a ni « OK » ni « Annuler ». Le contenu des pages est dans
 //! `crate::options`. Clavier : Tab ou flèches, Espace, Échap ferme.
 
-use super::app;
 use super::detail::{
     blend, Fonts, Painter, C_BAR, C_BAR_BG, C_BG, C_CARD, C_EDGE, C_LINE, C_MUTED, C_NEUTRAL,
     C_ORANGE, C_TEXT, C_TEXT2, C_VIOLET,
 };
 use super::upmix_engine::SharedStatus;
 use super::util;
+use super::{app, rules};
 use crate::config::{self, Config};
 use crate::options::{self, Action, Control, Env, Field, Page, Row, Toggle};
-use crate::upmix::Mode;
 use crate::vlc_module;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OPENFILENAMEW,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -73,6 +76,10 @@ struct State {
     edits: Vec<(Field, HWND)>,
     fonts: Fonts,
     brush: HBRUSH,
+    /// Défilement de la page, en px.
+    scroll: i32,
+    /// Défilement maximal, calculé en dessinant.
+    scroll_max: i32,
 }
 
 impl Drop for State {
@@ -112,6 +119,7 @@ pub fn register_class(hinst: HINSTANCE) {
 
 fn read_env(upmix: &SharedStatus) -> Env {
     let up = upmix.lock().map(|u| u.clone()).unwrap_or_default();
+    let r = rules::info();
     Env {
         autostart: util::autostart_enabled(),
         vlc_module: vlc_module::installed(),
@@ -119,6 +127,13 @@ fn read_env(upmix: &SharedStatus) -> Env {
         can_x2: up.can_x2,
         can_x3: up.can_x3,
         upmix_error: up.error,
+        outputs: up.outputs,
+        heard: r.heard,
+        running: r.running,
+        screens: r.screens,
+        hdr_failed: r.hdr_failed,
+        rule_upmix: r.upmix,
+        open_rule: None,
     }
 }
 
@@ -207,6 +222,8 @@ pub fn open(owner: HWND, path: PathBuf, upmix: SharedStatus, icon: Option<HICON>
                 edits,
                 fonts: Fonts::new(scale_of(hwnd)),
                 brush: CreateSolidBrush(C_BAR_BG),
+                scroll: 0,
+                scroll_max: 0,
             })
         });
         place(hwnd, pt);
@@ -394,7 +411,8 @@ fn edit_config(f: impl FnOnce(&mut Config)) {
 /// Relit le fichier et l'état du système.
 fn reload(hwnd: HWND) {
     let changed = with(|s| {
-        let env = read_env(&s.upmix);
+        let mut env = read_env(&s.upmix);
+        env.open_rule = s.env.open_rule.clone();
         let (cfg, err) = config::load_or_create(&s.path);
         let changed = env != s.env || cfg != s.cfg || err != s.cfg_error;
         s.env = env;
@@ -414,6 +432,44 @@ fn open_with(file: PCWSTR, arg: PCWSTR) {
     }
 }
 
+/// Ouvre une règle, ou la liste, en haut de page.
+fn show_rule(app: Option<String>) {
+    with(|s| {
+        s.env.open_rule = app;
+        s.scroll = 0;
+        s.focus = None;
+    });
+}
+
+fn add_rule(app: &str) {
+    edit_config(|c| {
+        options::apply(&Action::AddRule(app.to_string()), c);
+    });
+    show_rule(Some(app.to_string()));
+}
+
+/// Boîte « Ouvrir » de Windows. Seul le nom est gardé : le dossier change à
+/// chaque version pour beaucoup d'applis.
+fn pick_exe(hwnd: HWND) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut o = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("Applications (*.exe)\0*.exe\0"),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: w!("Choisir une application"),
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut o) }.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    Some(crate::rules::file_name(&path).to_string()).filter(|n| !n.is_empty())
+}
+
 fn activate(hwnd: HWND, t: Target) {
     let a = match t {
         Target::Edit(f) => {
@@ -428,18 +484,31 @@ fn activate(hwnd: HWND, t: Target) {
         }
         Target::Act(a) => a,
     };
-    let Some((path, env, mode)) = with(|s| {
-        (
-            s.path.clone(),
-            s.env.clone(),
-            Mode::parse(&s.cfg.upmix.mode),
-        )
-    }) else {
+    let Some((path, env, mode)) =
+        with(|s| (s.path.clone(), s.env.clone(), rules::upmix_mode(&s.cfg)))
+    else {
         return;
     };
     match &a {
         Action::Page(p) => {
-            with(|s| s.page = *p);
+            with(|s| {
+                s.page = *p;
+                s.env.open_rule = None;
+                s.scroll = 0;
+            });
+        }
+        Action::OpenRule(app) => show_rule(app.clone()),
+        Action::AddRule(app) => add_rule(app),
+        Action::BrowseRule => {
+            if let Some(app) = pick_exe(hwnd) {
+                add_rule(&app);
+            }
+        }
+        Action::DeleteRule(_) => {
+            edit_config(|c| {
+                options::apply(&a, c);
+            });
+            show_rule(None);
         }
         Action::Toggle(Toggle::Autostart) => {
             util::set_autostart(!env.autostart);
@@ -453,9 +522,14 @@ fn activate(hwnd: HWND, t: Target) {
             let arg = HSTRING::from(format!("\"{}\"", path.display()));
             open_with(w!("notepad.exe"), PCWSTR(arg.as_ptr()));
         }
-        _ => edit_config(|c| {
-            options::apply(&a, c);
-        }),
+        _ => {
+            edit_config(|c| {
+                options::apply(&a, c);
+            });
+            if a == Action::Toggle(Toggle::KeepAwake) {
+                rules::user_chose_awake();
+            }
+        }
     }
     reload(hwnd);
     layout(hwnd);
@@ -473,7 +547,13 @@ fn layout(hwnd: HWND) {
         let dc = GetDC(Some(hwnd));
         let mut p = Painter::new(dc, scale_of(hwnd), rc.right, true);
         let moves = with(|s| {
-            s.hits = draw(&mut p, s, rc);
+            let (hits, max) = draw(&mut p, s, rc);
+            (s.hits, s.scroll_max) = (hits, max);
+            // Page raccourcie : on ne reste pas en dessous de la fin.
+            if s.scroll > max {
+                s.scroll = max;
+                s.hits = draw(&mut p, s, rc).0;
+            }
             if s.focus.is_some_and(|f| f >= s.hits.len()) {
                 s.focus = None;
             }
@@ -525,14 +605,13 @@ fn rect(left: i32, top: i32, w: i32, h: i32) -> RECT {
 }
 
 /// Dessine la fenêtre (ou la mesure, si `p` est « à blanc ») et renvoie les
-/// zones cliquables, dans l'ordre du clavier.
-fn draw(p: &mut Painter, s: &State, rc: RECT) -> Vec<Hit> {
+/// zones cliquables, dans l'ordre du clavier, et le défilement maximal.
+fn draw(p: &mut Painter, s: &State, rc: RECT) -> (Vec<Hit>, i32) {
     let mut hits = Vec::new();
     p.fill(rc, C_BG);
     let side = p.px(SIDE);
     p.fill(rect(0, 0, side, rc.bottom), C_CARD);
     p.fill(rect(side, 0, p.px(1.0).max(1), rc.bottom), C_LINE);
-    p.brand_strip();
 
     // Pages.
     let item_h = p.px(34.0);
@@ -580,7 +659,8 @@ fn draw(p: &mut Painter, s: &State, rc: RECT) -> Vec<Hit> {
     // Réglages.
     let x0 = side + p.px(24.0);
     let x1 = rc.right - p.px(24.0);
-    p.y = p.px(24.0);
+    let pad = p.px(24.0);
+    p.y = pad - s.scroll;
     if let Some(e) = &s.cfg_error {
         // Une seule ligne : le détail du parseur TOML est long.
         let first = e.lines().next().unwrap_or_default();
@@ -601,13 +681,29 @@ fn draw(p: &mut Painter, s: &State, rc: RECT) -> Vec<Hit> {
         }
         draw_row(p, r, x0, x1, &mut hits);
     }
+    let max = (p.y + s.scroll + p.px(8.0) - rc.bottom).max(0);
+    if max > 0 {
+        // Repère de défilement, à la molette ou au clavier.
+        let track = rc.bottom - 2 * pad;
+        let h = (track * rc.bottom / (rc.bottom + max)).max(pad);
+        let top = pad + (track - h) * s.scroll.min(max) / max;
+        let w = p.px(4.0);
+        p.round_rect(
+            rect(rc.right - w - p.px(6.0), top, w, h),
+            C_NEUTRAL,
+            None,
+            2.0,
+        );
+    }
+    // Par-dessus une page qui a défilé.
+    p.brand_strip();
 
     if let Some(h) = s.focus.and_then(|f| hits.get(f)) {
         if matches!(h.target, Target::Act(_)) {
             focus_ring(p, h.rect);
         }
     }
-    hits
+    (hits, max)
 }
 
 fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
@@ -617,7 +713,7 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
     let stacked = matches!(r.control, Control::Choice(_));
     // Place gardée à droite pour le contrôle.
     let ctl_w = match &r.control {
-        Control::Switch(..) => p.px(40.0),
+        Control::Switch(..) | Control::Flag(..) => p.px(40.0),
         Control::Stepper(..) => p.px(132.0),
         Control::Text(_) => p.px(220.0),
         Control::Button(t, _) => p.text_width(t, p.fonts.body) + p.px(28.0),
@@ -638,13 +734,13 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
     let inner = if stacked { text_h } else { text_h.max(ctl_h) };
     let ty = top + pad + (inner - text_h) / 2;
     p.text(
-        r.label,
+        &r.label,
         p.fonts.body,
         C_TEXT,
         x0,
         tx1,
         ty,
-        DT_LEFT | DT_SINGLELINE,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     p.text(
         &r.help,
@@ -660,10 +756,15 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
     let cy = top + pad + (inner - ctl_h) / 2;
     let mut bottom = top + pad + inner;
     match &r.control {
-        Control::Switch(t, on) => {
+        Control::Switch(..) | Control::Flag(..) => {
+            let (on, action) = match &r.control {
+                Control::Switch(t, on) => (*on, Action::Toggle(*t)),
+                Control::Flag(on, a) => (*on, a.clone()),
+                _ => return,
+            };
             let h = p.px(20.0);
             let sw = rect(cx, top + pad + (inner - h) / 2, ctl_w, h);
-            draw_switch(p, sw, *on);
+            draw_switch(p, sw, on);
             // Toute la ligne bascule le réglage, pas seulement le bouton.
             hits.push(Hit {
                 rect: rect(
@@ -672,7 +773,7 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
                     x1 - x0 + p.px(12.0),
                     inner + 2 * pad - p.px(6.0),
                 ),
-                target: Target::Act(Action::Toggle(*t)),
+                target: Target::Act(action),
             });
         }
         Control::Stepper(st, value) => {
@@ -715,7 +816,9 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
             let gap = p.px(6.0);
             let (mut x, mut y) = (x0, bottom + p.px(8.0));
             for (t, on, a) in v {
-                let w = (p.text_width(t, p.fonts.body) + p.px(24.0)).max(p.px(48.0));
+                let w = (p.text_width(t, p.fonts.body) + p.px(24.0))
+                    .max(p.px(48.0))
+                    .min(x1 - x0);
                 if x > x0 && x + w > x1 {
                     x = x0;
                     y += ctl_h + gap;
@@ -750,7 +853,7 @@ fn draw_chip(p: &Painter, r: RECT, text: &str, on: bool) {
         r.left,
         r.right,
         r.top + (r.bottom - r.top - h) / 2,
-        DT_CENTER | DT_SINGLELINE,
+        DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 }
 
@@ -830,6 +933,16 @@ fn target_at(lparam: LPARAM) -> Option<Target> {
     .flatten()
 }
 
+fn scroll_by(hwnd: HWND, dy: i32) {
+    let moved = with(|s| {
+        let to = (s.scroll + dy).clamp(0, s.scroll_max);
+        std::mem::replace(&mut s.scroll, to) != to
+    });
+    if moved == Some(true) {
+        layout(hwnd);
+    }
+}
+
 fn move_focus(hwnd: HWND, back: bool) {
     let field = with(|s| {
         let n = s.hits.len();
@@ -849,6 +962,26 @@ fn move_focus(hwnd: HWND, back: bool) {
     if let Some(t) = field {
         activate(hwnd, t);
     }
+    // L'élément visé peut être hors de vue.
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let by = with(|s| {
+        let r = s.focus.and_then(|f| s.hits.get(f))?.rect;
+        let m = 16;
+        // Colonne des pages : ne défile pas.
+        if r.left < (SIDE * scale_of(hwnd)) as i32 {
+            None
+        } else if r.top < m {
+            Some(r.top - m)
+        } else {
+            Some((r.bottom + m - rc.bottom).max(0))
+        }
+    })
+    .flatten()
+    .unwrap_or(0);
+    scroll_by(hwnd, by);
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -894,6 +1027,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     activate(hwnd, t);
                 }
             }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let notches = (wparam.0 >> 16) as u16 as i16 as f32 / WHEEL_DELTA as f32;
+            scroll_by(hwnd, (-notches * 60.0 * scale_of(hwnd)) as i32);
             LRESULT(0)
         }
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {

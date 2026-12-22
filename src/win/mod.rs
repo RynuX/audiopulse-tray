@@ -2,6 +2,7 @@
 
 pub mod app;
 mod detail;
+mod hdr;
 mod icon;
 mod keepalive;
 mod loopback;
@@ -9,6 +10,7 @@ mod openfiles;
 mod options;
 mod policy;
 mod process;
+mod rules;
 pub mod upmix_engine;
 mod util;
 mod wasapi;

@@ -23,35 +23,36 @@ pub fn running_name(prefixes: &[&str]) -> Option<String> {
 /// l'un des préfixes.
 pub fn running(prefixes: &[&str]) -> Option<(String, u32)> {
     let prefixes: Vec<String> = prefixes.iter().map(|p| p.to_lowercase()).collect();
+    list()
+        .into_iter()
+        .find(|(name, _)| prefixes.iter().any(|p| name.starts_with(p)))
+}
+
+/// Tous les processus : (nom en minuscules, PID).
+pub fn list() -> Vec<(String, u32)> {
+    let mut v = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return None;
+            return v;
         };
-        let mut entry = PROCESSENTRY32W {
+        let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut found = None;
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|c| *c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-                if prefixes.iter().any(|p| name.starts_with(p)) {
-                    found = Some((name, entry.th32ProcessID));
-                    break;
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let len = e
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
+            v.push((name, e.th32ProcessID));
+            more = Process32NextW(snap, &mut e).is_ok();
         }
         let _ = CloseHandle(snap);
-        found
     }
+    v
 }
 
 /// Chemin complet de l'exécutable d'un PID, ou `None` si inaccessible.

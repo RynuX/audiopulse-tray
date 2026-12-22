@@ -90,6 +90,21 @@ automatiquement s'il est modifié à la main :
 - `[update] check = false` pour ne pas vérifier les mises à jour (une requête par jour vers api.github.com).
 - `[ui] notifications = false` pour couper les notifications (elles respectent le mode Ne pas déranger).
 
+### Règles par appli
+
+Options › **Règles** : tant qu'une appli tourne, AudioPulse peut choisir la **sortie**, l'**upmix**, le
+**maintien en éveil** de la sortie numérique et activer le **HDR** ; à la fermeture, tout revient comme avant.
+
+- Les applis entendues récemment sont proposées ; **Parcourir…** choisit n'importe quel `.exe`.
+- Deux applis ouvertes : pour chaque réglage, celle lancée en dernier gagne.
+- Un choix fait à la main pendant la règle (sortie, upmix) est respecté.
+- L'état d'avant est noté dans `%APPDATA%\AudioPulseTray\rules-state.json` avant tout changement : après
+  un plantage, il est rétabli au lancement suivant.
+- Deux exécutables de même nom : écrire le chemin complet dans `app`, dans `config.toml`.
+- Le HDR s'active sur tous les écrans allumés compatibles ; ceux déjà en HDR y restent. L'appli est
+  repérée dans la seconde qui suit son lancement : un jeu qui ne regarde le HDR qu'au tout début
+  peut demander d'être relancé.
+
 ### Activer l'interface web de MPC-HC / MPC-BE
 
 Options › Lecteur › Interface Web : cocher **Écouter sur le port** (13579 par défaut).

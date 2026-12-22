@@ -4,6 +4,7 @@
 
 use crate::channels::Layout;
 use crate::config::{Config, SourcePriority};
+use crate::rules::{file_name, Rule};
 use crate::upmix::Mode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,15 +14,17 @@ pub enum Page {
     Speakers,
     Players,
     Upmix,
+    Rules,
     Advanced,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [
+    pub const ALL: [Page; 6] = [
         Page::General,
         Page::Speakers,
         Page::Players,
         Page::Upmix,
+        Page::Rules,
         Page::Advanced,
     ];
 
@@ -31,6 +34,7 @@ impl Page {
             Page::Speakers => "Enceintes",
             Page::Players => "Lecteurs",
             Page::Upmix => "Upmix",
+            Page::Rules => "Règles",
             Page::Advanced => "Avancé",
         }
     }
@@ -45,6 +49,19 @@ pub struct Env {
     pub can_x2: bool,
     pub can_x3: bool,
     pub upmix_error: Option<String>,
+    /// Sorties branchées : (ID, nom).
+    pub outputs: Vec<(String, String)>,
+    /// Applis entendues récemment, proposées pour une nouvelle règle.
+    pub heard: Vec<String>,
+    /// Applis dont la règle est en cours.
+    pub running: Vec<String>,
+    /// Écrans compatibles HDR (`None` : pas encore regardé).
+    pub screens: Option<usize>,
+    pub hdr_failed: bool,
+    /// Mode d'upmix imposé en ce moment par une règle.
+    pub rule_upmix: Option<Mode>,
+    /// Règle ouverte dans la page « Règles » (nom de l'appli).
+    pub open_rule: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,11 +143,31 @@ pub enum Action {
     VlcModule,
     GetCable,
     OpenFile,
+    /// Ouvre une règle, ou revient à la liste.
+    OpenRule(Option<String>),
+    AddRule(String),
+    /// Choisit un exécutable sur le disque.
+    BrowseRule,
+    DeleteRule(String),
+    /// Modifie la règle de cette appli.
+    Rule(String, RuleEdit),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleEdit {
+    Enabled(bool),
+    /// (ID, nom) ; `None` : ne pas changer, comme pour les suivants.
+    Output(Option<(String, String)>),
+    Upmix(Option<Mode>),
+    KeepAwake(Option<bool>),
+    Hdr(bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
     Switch(Toggle, bool),
+    /// Interrupteur qui porte son effet.
+    Flag(bool, Action),
     /// Choix exclusif : (libellé, choisi, effet).
     Choice(Vec<(String, bool, Action)>),
     Stepper(Step, String),
@@ -142,14 +179,14 @@ pub enum Control {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
-    pub label: &'static str,
+    pub label: String,
     pub help: String,
     pub control: Control,
 }
 
-fn row(label: &'static str, help: &str, control: Control) -> Row {
+fn row(label: &str, help: &str, control: Control) -> Row {
     Row {
-        label,
+        label: label.into(),
         help: help.into(),
         control,
     }
@@ -299,6 +336,18 @@ pub fn rows(page: Page, c: &Config, env: &Env) -> Vec<Row> {
                 },
                 Control::Choice(modes),
             ));
+            if let Some(m) = env.rule_upmix {
+                let what = match m {
+                    Mode::Off => "Désactivé",
+                    Mode::X2 => "Stéréo X2",
+                    Mode::X3 => "Stéréo X3",
+                };
+                v.push(row(
+                    "Règle en cours",
+                    &format!("{what} tant que l'appli tourne. Choisir un mode ici passe devant."),
+                    Control::None,
+                ));
+            }
             if !env.cable {
                 v.push(row(
                     "VB-Cable",
@@ -327,6 +376,13 @@ pub fn rows(page: Page, c: &Config, env: &Env) -> Vec<Row> {
             ));
             v
         }
+        Page::Rules => {
+            let open = env.open_rule.as_deref();
+            match open.and_then(|a| c.rules.iter().find(|r| r.is_for(a))) {
+                Some(r) => rule_rows(r, env),
+                None => rule_list(c, env),
+            }
+        }
         Page::Advanced => vec![
             row("Relevé toutes les", "", st(Step::Poll)),
             row("Silence après", "", st(Step::Silence)),
@@ -346,6 +402,143 @@ pub fn rows(page: Page, c: &Config, env: &Env) -> Vec<Row> {
             ),
         ],
     }
+}
+
+fn rule_list(c: &Config, env: &Env) -> Vec<Row> {
+    let has = |app: &str| c.rules.iter().any(|r| r.is_for(app));
+    let mut add: Vec<(String, bool, Action)> = env
+        .heard
+        .iter()
+        .filter(|a| !has(a))
+        .map(|a| (a.clone(), false, Action::AddRule(a.clone())))
+        .collect();
+    let help = if add.is_empty() {
+        "Des réglages tant qu'une appli tourne, puis tout revient comme avant."
+    } else {
+        "Des réglages tant qu'une appli tourne, puis tout revient comme avant. \
+         Applis entendues récemment :"
+    };
+    add.push(("Parcourir…".into(), false, Action::BrowseRule));
+    let mut v = vec![row("Nouvelle règle", help, Control::Choice(add))];
+    for r in &c.rules {
+        let state = if !r.enabled {
+            "Suspendue · "
+        } else if env.running.iter().any(|a| r.is_for(a)) {
+            "En cours · "
+        } else {
+            ""
+        };
+        v.push(row(
+            file_name(&r.app),
+            &format!("{state}{}", r.summary()),
+            Control::Button("Modifier", Action::OpenRule(Some(r.app.clone()))),
+        ));
+    }
+    v
+}
+
+fn rule_rows(r: &Rule, env: &Env) -> Vec<Row> {
+    let act = |e: RuleEdit| Action::Rule(r.app.clone(), e);
+    let keep = "Ne pas changer".to_string();
+
+    let mut outputs = vec![(
+        keep.clone(),
+        r.output.is_empty(),
+        act(RuleEdit::Output(None)),
+    )];
+    for (id, name) in &env.outputs {
+        outputs.push((
+            name.clone(),
+            *id == r.output,
+            act(RuleEdit::Output(Some((id.clone(), name.clone())))),
+        ));
+    }
+    let unplugged = !outputs.iter().any(|(_, on, _)| *on);
+    if unplugged {
+        let out = (r.output.clone(), r.output_name.clone());
+        let name = if r.output_name.is_empty() {
+            "Sortie choisie".to_string()
+        } else {
+            r.output_name.clone()
+        };
+        outputs.push((name, true, act(RuleEdit::Output(Some(out)))));
+    }
+
+    let cur = r.upmix_mode();
+    let mut modes = vec![
+        (keep.clone(), cur.is_none(), act(RuleEdit::Upmix(None))),
+        (
+            "Désactivé".to_string(),
+            cur == Some(Mode::Off),
+            act(RuleEdit::Upmix(Some(Mode::Off))),
+        ),
+    ];
+    for (label, m) in [("Stéréo X2", Mode::X2), ("Stéréo X3", Mode::X3)] {
+        if env.cable || cur == Some(m) {
+            modes.push((label.into(), cur == Some(m), act(RuleEdit::Upmix(Some(m)))));
+        }
+    }
+
+    let awake = |label: &str, k: Option<bool>| {
+        (
+            label.to_string(),
+            r.keep_awake == k,
+            act(RuleEdit::KeepAwake(k)),
+        )
+    };
+    vec![
+        row(
+            file_name(&r.app),
+            "",
+            Control::Button("Toutes les règles", Action::OpenRule(None)),
+        ),
+        row(
+            "Règle active",
+            "",
+            Control::Flag(r.enabled, act(RuleEdit::Enabled(!r.enabled))),
+        ),
+        row(
+            "Sortie",
+            if unplugged {
+                "Débranchée : la règle attend qu'elle revienne."
+            } else {
+                ""
+            },
+            Control::Choice(outputs),
+        ),
+        row(
+            "Upmix",
+            if env.cable {
+                "Si la sortie le permet. Ajoute environ 40 ms de délai."
+            } else {
+                "X2 et X3 demandent VB-Cable (page Upmix)."
+            },
+            Control::Choice(modes),
+        ),
+        row(
+            "HDR",
+            match (env.screens, env.hdr_failed) {
+                (Some(0), _) => "Aucun écran compatible détecté.",
+                (_, true) => "Windows a refusé le dernier changement.",
+                _ => "L'active sur tous les écrans compatibles.",
+            },
+            Control::Flag(r.hdr, act(RuleEdit::Hdr(!r.hdr))),
+        ),
+        row(
+            "Garder la sortie numérique éveillée",
+            "",
+            Control::Choice(vec![
+                awake("Ne pas changer", None),
+                awake("Oui", Some(true)),
+                awake("Non", Some(false)),
+            ]),
+        ),
+        row(
+            "Supprimer cette règle",
+            "",
+            Control::Button("Supprimer", Action::DeleteRule(r.app.clone())),
+        ),
+    ]
 }
 
 fn toggle_value(t: Toggle, c: &Config, env: &Env) -> bool {
@@ -423,7 +616,34 @@ pub fn apply(a: &Action, c: &mut Config) -> bool {
             // Les bornes du fichier valent aussi ici.
             *c = std::mem::take(c).sanitized();
         }
+        Action::AddRule(app) => {
+            if !c.rules.iter().any(|r| r.is_for(app)) {
+                c.rules.push(Rule {
+                    app: app.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        Action::DeleteRule(app) => c.rules.retain(|r| !r.is_for(app)),
+        Action::Rule(app, e) => {
+            let Some(r) = c.rules.iter_mut().find(|r| r.is_for(app)) else {
+                return true;
+            };
+            match e {
+                RuleEdit::Enabled(on) => r.enabled = *on,
+                RuleEdit::Output(o) => {
+                    (r.output, r.output_name) = o.clone().unwrap_or_default();
+                }
+                RuleEdit::Upmix(m) => {
+                    r.upmix = m.map(|m| m.key().to_string()).unwrap_or_default();
+                }
+                RuleEdit::KeepAwake(k) => r.keep_awake = *k,
+                RuleEdit::Hdr(on) => r.hdr = *on,
+            }
+        }
         Action::Page(_)
+        | Action::OpenRule(_)
+        | Action::BrowseRule
         | Action::Upmix(_)
         | Action::VlcModule
         | Action::GetCable
@@ -509,6 +729,59 @@ mod tests {
         assert!(matches!(&r[0].control, Control::Choice(v) if v.len() == 2));
         assert!(r.iter().any(|r| r.label == "VB-Cable"));
         assert!(!r.iter().any(|r| r.label == "Volume en X3"));
+    }
+
+    #[test]
+    fn rules_are_added_edited_and_deleted() {
+        let mut c = Config::default();
+        let mut env = Env {
+            heard: vec!["jeu.exe".into(), "vlc.exe".into()],
+            outputs: vec![("id".into(), "TV".into())],
+            ..Default::default()
+        };
+        let adds = |c: &Config, env: &Env| match &rows(Page::Rules, c, env)[0].control {
+            Control::Choice(v) => v.len(),
+            _ => 0,
+        };
+        assert_eq!(adds(&c, &env), 3);
+        apply(&Action::AddRule("jeu.exe".into()), &mut c);
+        apply(&Action::AddRule("JEU.exe".into()), &mut c);
+        assert_eq!(c.rules.len(), 1);
+        assert_eq!(adds(&c, &env), 2);
+
+        env.open_rule = Some("jeu.exe".into());
+        let by = |c: &Config, env: &Env, l: &str| {
+            let v = rows(Page::Rules, c, env);
+            v.into_iter().find(|r| r.label == l).unwrap()
+        };
+        for l in ["Sortie", "Upmix", "Garder la sortie numérique éveillée"] {
+            assert_eq!(chosen(&by(&c, &env, l)), ["Ne pas changer"], "{l}");
+        }
+        // Choisit la dernière proposition de chaque ligne, puis relit le fichier.
+        for l in ["Sortie", "Upmix", "Garder la sortie numérique éveillée"] {
+            let Control::Choice(v) = by(&c, &env, l).control else {
+                panic!()
+            };
+            apply(&v.last().unwrap().2, &mut c);
+        }
+        let Control::Flag(false, a) = by(&c, &env, "HDR").control else {
+            panic!()
+        };
+        apply(&a, &mut c);
+        let c2 = Config::parse(&c.to_toml()).unwrap();
+        assert_eq!(c2, c);
+        assert_eq!(
+            c.rules[0].summary(),
+            "TV · Sans upmix · Sortie non maintenue · HDR"
+        );
+        // Débranchée : le choix reste visible.
+        env.outputs.clear();
+        assert_eq!(chosen(&by(&c, &env, "Sortie")), ["TV"]);
+
+        apply(&Action::DeleteRule("jeu.exe".into()), &mut c);
+        assert!(c.rules.is_empty());
+        // La règle ouverte n'existe plus : retour à la liste.
+        assert_eq!(rows(Page::Rules, &c, &env)[0].label, "Nouvelle règle");
     }
 
     #[test]
