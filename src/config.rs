@@ -206,7 +206,8 @@ impl Config {
             SourcePriority::Windows => "windows",
         };
         format!(
-            r#"# AudioPulse Tray : configuration. Relue automatiquement à chaque enregistrement.
+            r#"# AudioPulse Tray : configuration. Plus simple : clic droit sur l'icône › Options.
+# Relue automatiquement à chaque enregistrement.
 
 # Intervalle de mise à jour en millisecondes (250 à 60000).
 poll_interval_ms = {poll}
@@ -266,7 +267,7 @@ keep_awake = {keep_awake}
 
 [upmix]
 # Stéréo X2 / X3 : la stéréo recopiée sur les enceintes arrière (X2, 5.1) ou
-# sur les côtés et l'arrière (X3, 7.1). Le plus simple : menu « Upmix stéréo ».
+# sur les côtés et l'arrière (X3, 7.1). Le plus simple : menu « Upmix stéréo » ou Options.
 # Nécessite une carte son virtuelle (VB-Cable) : pendant l'upmix, elle devient
 # la sortie par défaut de Windows, AudioPulse la lit, recopie les canaux et
 # envoie le résultat à la vraie sortie (environ 40 ms de délai).
@@ -348,6 +349,18 @@ pub fn save(path: &Path, c: &Config) -> Result<(), String> {
     std::fs::write(path, c.to_toml()).map_err(|e| e.to_string())
 }
 
+/// Modifie la version sur disque et l'enregistre. Un fichier illisible est
+/// d'abord mis de côté : repartir des valeurs par défaut l'effacerait.
+pub fn edit(path: &Path, f: impl FnOnce(&mut Config)) -> Result<Config, String> {
+    let (mut c, err) = load_or_create(path);
+    if err.is_some() && path.exists() {
+        std::fs::copy(path, path.with_extension("invalide.toml")).map_err(|e| e.to_string())?;
+    }
+    f(&mut c);
+    save(path, &c)?;
+    Ok(c)
+}
+
 pub fn modified(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -394,6 +407,21 @@ mod tests {
     #[test]
     fn invalid_file_reports_error() {
         assert!(Config::parse("poll_interval_ms = \"vite\"").is_err());
+    }
+
+    #[test]
+    fn edit_keeps_a_copy_of_a_broken_file() {
+        let dir = std::env::temp_dir().join(format!("apt-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "speakers = \"5.1\"\noups").unwrap();
+        edit(&path, |c| c.ui.notifications = false).unwrap();
+        let (c, err) = load_or_create(&path);
+        assert!(err.is_none() && !c.ui.notifications);
+        let kept = std::fs::read_to_string(dir.join("config.invalide.toml")).unwrap();
+        assert!(kept.contains("oups"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

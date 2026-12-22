@@ -15,6 +15,7 @@ mod media;
 mod model;
 mod mpc;
 mod openfile;
+mod options;
 mod surround;
 mod update;
 mod upmix;

@@ -27,9 +27,7 @@ pub enum VlcError {
 impl VlcError {
     pub fn hint(&self) -> &'static str {
         match self {
-            VlcError::NoPassword | VlcError::Unauthorized => {
-                "Renseigne [vlc] password dans Paramètres."
-            }
+            VlcError::NoPassword | VlcError::Unauthorized => "Options › Avancé › Mot de passe VLC.",
             VlcError::NotListening => "Active l'interface « Web » dans les préférences de VLC.",
             _ => "",
         }
