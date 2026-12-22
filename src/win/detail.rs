@@ -504,20 +504,20 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 // Piste « Signature » : noir, données en blanc, la marque en dégradé
 // violet → orange (liseré du haut, nom), jamais en aplat. Les couleurs
 // d'état (vert, orange, rouge, violet, bleu) restent des aplats.
-const C_BG: COLORREF = rgb(0x0a, 0x0c, 0x11);
-const C_CARD: COLORREF = rgb(0x10, 0x13, 0x1a);
-const C_LINE: COLORREF = rgb(0x1d, 0x22, 0x30);
-const C_EDGE: COLORREF = rgb(0x23, 0x28, 0x38);
-const C_NEUTRAL: COLORREF = rgb(0x2a, 0x31, 0x42);
-const C_TEXT: COLORREF = rgb(0xf3, 0xf5, 0xf9);
-const C_TEXT2: COLORREF = rgb(0xe2, 0xe7, 0xef);
-const C_MUTED: COLORREF = rgb(0xa0, 0xa8, 0xb8);
-const C_BAR_BG: COLORREF = rgb(0x15, 0x19, 0x25);
+pub(super) const C_BG: COLORREF = rgb(0x0a, 0x0c, 0x11);
+pub(super) const C_CARD: COLORREF = rgb(0x10, 0x13, 0x1a);
+pub(super) const C_LINE: COLORREF = rgb(0x1d, 0x22, 0x30);
+pub(super) const C_EDGE: COLORREF = rgb(0x23, 0x28, 0x38);
+pub(super) const C_NEUTRAL: COLORREF = rgb(0x2a, 0x31, 0x42);
+pub(super) const C_TEXT: COLORREF = rgb(0xf3, 0xf5, 0xf9);
+pub(super) const C_TEXT2: COLORREF = rgb(0xe2, 0xe7, 0xef);
+pub(super) const C_MUTED: COLORREF = rgb(0xa0, 0xa8, 0xb8);
+pub(super) const C_BAR_BG: COLORREF = rgb(0x15, 0x19, 0x25);
 /// Niveaux (vumètres, plan, applis) : bleu néon, pour qu'ils se lisent
 /// comme actifs.
-const C_BAR: COLORREF = rgb(0x38, 0xb6, 0xff);
-const C_VIOLET: COLORREF = rgb(0x9b, 0x4d, 0xff);
-const C_ORANGE: COLORREF = rgb(0xff, 0x7a, 0x1a);
+pub(super) const C_BAR: COLORREF = rgb(0x38, 0xb6, 0xff);
+pub(super) const C_VIOLET: COLORREF = rgb(0x9b, 0x4d, 0xff);
+pub(super) const C_ORANGE: COLORREF = rgb(0xff, 0x7a, 0x1a);
 
 /// Couleur du trait qui relie deux étapes : vert sans perte, orange si le
 /// flux change, etc.
@@ -582,7 +582,7 @@ fn room_pos(bit: u32) -> (f32, f32) {
     }
 }
 
-fn blend(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+pub(super) fn blend(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
     let t = t.clamp(0.0, 1.0);
     let ch = |shift: u32| -> u8 {
         let x = ((a.0 >> shift) & 0xff) as f32;
@@ -592,9 +592,9 @@ fn blend(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
     rgb(ch(0), ch(8), ch(16))
 }
 
-struct Fonts {
-    small: HFONT,
-    body: HFONT,
+pub(super) struct Fonts {
+    pub(super) small: HFONT,
+    pub(super) body: HFONT,
     bold: HFONT,
     title: HFONT,
     caps: HFONT,
@@ -603,7 +603,7 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new(scale: f32) -> Fonts {
+    pub(super) fn new(scale: f32) -> Fonts {
         let mk_face = |face: &str, px: f32, weight: i32| unsafe {
             let face = wide(face);
             CreateFontW(
@@ -647,19 +647,19 @@ impl Drop for Fonts {
     }
 }
 
-struct Painter {
-    dc: HDC,
+pub(super) struct Painter {
+    pub(super) dc: HDC,
     s: f32,
     w: i32,
-    y: i32,
-    dry: bool,
-    fonts: Fonts,
+    pub(super) y: i32,
+    pub(super) dry: bool,
+    pub(super) fonts: Fonts,
     open: Folds,
     hits: Vec<(RECT, Fold)>,
 }
 
 impl Painter {
-    fn new(dc: HDC, scale: f32, width: i32, dry: bool) -> Painter {
+    pub(super) fn new(dc: HDC, scale: f32, width: i32, dry: bool) -> Painter {
         unsafe {
             SetBkMode(dc, TRANSPARENT);
         }
@@ -675,11 +675,11 @@ impl Painter {
         }
     }
 
-    fn px(&self, v: f32) -> i32 {
+    pub(super) fn px(&self, v: f32) -> i32 {
         (v * self.s).round() as i32
     }
 
-    fn fill(&self, r: RECT, c: COLORREF) {
+    pub(super) fn fill(&self, r: RECT, c: COLORREF) {
         if self.dry {
             return;
         }
@@ -690,7 +690,13 @@ impl Painter {
         }
     }
 
-    fn round_rect(&self, r: RECT, fill: COLORREF, border: Option<COLORREF>, radius: f32) {
+    pub(super) fn round_rect(
+        &self,
+        r: RECT,
+        fill: COLORREF,
+        border: Option<COLORREF>,
+        radius: f32,
+    ) {
         if self.dry {
             return;
         }
@@ -713,7 +719,7 @@ impl Painter {
 
     /// Écrit `text` dans le rectangle (x0..x1, y), renvoie la hauteur utilisée.
     #[allow(clippy::too_many_arguments)]
-    fn text(
+    pub(super) fn text(
         &self,
         text: &str,
         font: HFONT,
@@ -753,7 +759,13 @@ impl Painter {
     }
 
     /// Hauteur qu'occuperait `text` sur `width` pixels, sans dessiner.
-    fn text_extent(&self, text: &str, font: HFONT, width: i32, flags: DRAW_TEXT_FORMAT) -> i32 {
+    pub(super) fn text_extent(
+        &self,
+        text: &str,
+        font: HFONT,
+        width: i32,
+        flags: DRAW_TEXT_FORMAT,
+    ) -> i32 {
         unsafe {
             let old = SelectObject(self.dc, font.into());
             let mut buf: Vec<u16> = text.encode_utf16().collect();
@@ -769,7 +781,7 @@ impl Painter {
         }
     }
 
-    fn text_width(&self, text: &str, font: HFONT) -> i32 {
+    pub(super) fn text_width(&self, text: &str, font: HFONT) -> i32 {
         unsafe {
             let old = SelectObject(self.dc, font.into());
             let mut buf: Vec<u16> = text.encode_utf16().collect();
@@ -791,7 +803,7 @@ impl Painter {
     }
 
     /// Hauteur d'une ligne dans cette police.
-    fn text_height(&self, font: HFONT) -> i32 {
+    pub(super) fn text_height(&self, font: HFONT) -> i32 {
         unsafe {
             let old = SelectObject(self.dc, font.into());
             let mut buf: Vec<u16> = "Ag".encode_utf16().collect();
@@ -1067,7 +1079,7 @@ impl Painter {
         self.gradient(r, c0, c1, GRADIENT_FILL_RECT_H);
     }
 
-    fn gradient(&self, r: RECT, c0: COLORREF, c1: COLORREF, mode: GRADIENT_FILL) {
+    pub(super) fn gradient(&self, r: RECT, c0: COLORREF, c1: COLORREF, mode: GRADIENT_FILL) {
         if self.dry || r.right <= r.left || r.bottom <= r.top {
             return;
         }
@@ -1091,7 +1103,7 @@ impl Painter {
 
     /// Liseré violet → orange en haut de la fenêtre, avec une lueur qui
     /// s'éteint vers le bas (rangées de plus en plus proches du fond).
-    fn brand_strip(&self) {
+    pub(super) fn brand_strip(&self) {
         let h = self.px(3.0).max(2);
         self.hgrad(
             RECT {

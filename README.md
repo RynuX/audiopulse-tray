@@ -67,8 +67,10 @@ La couleur ne sert qu'aux situations à signaler, toujours avec un symbole :
 
 ## Configuration
 
-`%APPDATA%\AudioPulseTray\config.toml`, créé au premier lancement (menu **Paramètres…**).
-Il est relu automatiquement à chaque enregistrement.
+Clic droit sur l'icône › **Options…** : tous les réglages, enregistrés aussitôt.
+
+Ils sont gardés dans `%APPDATA%\AudioPulseTray\config.toml` (Options › Avancé › **Ouvrir**), relu
+automatiquement s'il est modifié à la main :
 
 - `speakers = "5.1"` : ton installation réelle, pour détecter le son envoyé dans le vide.
   Avec `"auto"`, AudioPulse reprend les enceintes cochées dans Windows (Panneau de configuration ›

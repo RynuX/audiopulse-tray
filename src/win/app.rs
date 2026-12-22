@@ -8,6 +8,7 @@
 
 use super::detail::{self, Detail};
 use super::icon::{self, IconSpec};
+use super::options;
 use super::upmix_engine;
 use super::util::{self, copy_wide, wide};
 use super::{openfiles, process, wasapi::Wasapi};
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -158,6 +159,7 @@ pub fn run() {
         };
         RegisterClassW(&wc);
         detail::register_class(hinst);
+        options::register_class(hinst);
 
         // Fenêtre cachée « normale » (pas HWND_MESSAGE) : elle seule reçoit
         // le message TaskbarCreated quand l'Explorateur redémarre.
@@ -214,6 +216,9 @@ pub fn run() {
             })
         });
         with_app(|app| app.add_tray_icon());
+        if std::env::args().any(|a| a == "--options") {
+            with_app(|app| app.open_options());
+        }
         {
             let shared = shared_of_app();
             let path = with_app(|a| a.config_path.clone()).unwrap_or_default();
@@ -570,6 +575,28 @@ impl App {
         let _ = self.tx.send(Cmd::Refresh);
     }
 
+    fn open_options(&self) {
+        // Icône de la barre des tâches : la même que dans la zone de notification.
+        let icon = self.shared.snapshot.lock().ok().and_then(|s| {
+            icon::render(
+                &IconSpec {
+                    badge: s.badge.clone(),
+                    situation: s.situation,
+                    partial: s.partial,
+                    heights: s.heights,
+                    light: false,
+                },
+                32,
+            )
+        });
+        options::open(
+            self.hwnd,
+            self.config_path.clone(),
+            self.shared.upmix.clone(),
+            icon,
+        );
+    }
+
     fn copy_summary(&self) {
         if let Ok(s) = self.shared.snapshot.lock() {
             util::set_clipboard_text(self.hwnd, &s.summary);
@@ -598,18 +625,7 @@ impl App {
             ID_PRIO_VLC => self.set_priority(SourcePriority::Vlc),
             ID_PRIO_MPC => self.set_priority(SourcePriority::Mpc),
             ID_PRIO_WIN => self.set_priority(SourcePriority::Windows),
-            ID_SETTINGS => unsafe {
-                let _ = config::load_or_create(&self.config_path);
-                let path = HSTRING::from(self.config_path.as_os_str());
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    w!("notepad.exe"),
-                    &path,
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            },
+            ID_SETTINGS => self.open_options(),
             ID_SOUND => unsafe {
                 ShellExecuteW(
                     None,
@@ -759,7 +775,7 @@ fn show_menu() {
             }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(MF_STRING, ID_SETTINGS, "Paramètres… (config.toml)");
+        add(MF_STRING, ID_SETTINGS, "Options…");
         add(MF_STRING, ID_SOUND, "Paramètres son de Windows");
         let auto = if util::autostart_enabled() {
             MF_STRING | MF_CHECKED
@@ -845,7 +861,7 @@ fn show_menu() {
 
 /// Installe ou retire le module VLC, en expliquant ce qui va se passer.
 /// Appelé hors de l'emprunt de `APP` (boîtes de dialogue modales).
-fn vlc_module_dialog(hwnd: HWND, installed: bool) {
+pub(super) fn vlc_module_dialog(hwnd: HWND, installed: bool) {
     let msgbox = |text: &str, flags: MESSAGEBOX_STYLE| -> MESSAGEBOX_RESULT {
         let t = wide(text);
         unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), w!("Module VLC"), flags) }
@@ -870,7 +886,7 @@ fn vlc_module_dialog(hwnd: HWND, installed: bool) {
          • Un petit script est copié dans %APPDATA%\\vlc\\lua\\intf\\audiopulse.lua.\n\
          • Deux lignes sont ajoutées à la configuration de VLC (une copie de sécurité est gardée).\n\
          • Rien ne passe par le réseau, aucun mot de passe.\n\n\
-         Tu pourras le retirer depuis ce même menu. Installer ?",
+         Tu pourras le retirer au même endroit. Installer ?",
         MB_OKCANCEL | MB_ICONQUESTION,
     );
     if ok != IDOK {
@@ -892,7 +908,7 @@ fn db_label(db: f32) -> String {
 
 /// Change le mode d'upmix ; explique le fonctionnement à la première
 /// activation. Appelé hors de l'emprunt de `APP` (boîte modale).
-fn upmix_dialog(hwnd: HWND, path: &std::path::Path, current: Mode, mode: Mode) {
+pub(super) fn upmix_dialog(hwnd: HWND, path: &std::path::Path, current: Mode, mode: Mode) {
     if mode == current {
         return;
     }
@@ -1023,6 +1039,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             if msg == detail::WM_DETAIL_CLOSED {
                 with_app(|a| a.shared.detail_open.store(false, Ordering::Relaxed));
+                return LRESULT(0);
+            }
+            if msg == options::WM_OPTIONS_CHANGED {
+                with_app(|a| {
+                    let _ = a.tx.send(Cmd::Refresh);
+                });
                 return LRESULT(0);
             }
             if msg == detail::WM_DETAIL_COPY {
@@ -1456,7 +1478,7 @@ fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {
         return PlayerProbe::Err {
             player: player.into(),
             message: "codec inconnu (lecture des fichiers désactivée)".into(),
-            hint: "[mpc] read_files = true pour lire le codec dans le fichier.".into(),
+            hint: "Options › Lecteurs › Lire les fichiers.".into(),
         };
     }
     if cache.as_ref().map(|c| &c.0) != Some(&path) {
