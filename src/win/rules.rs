@@ -1,0 +1,316 @@
+//! Thread des règles par application (`crate::rules`).
+//!
+//! Upmix et maintien en éveil : la règle ne touche pas à `config.toml`, elle
+//! passe devant ([`upmix_mode`], [`keep_awake`]) tant que l'appli tourne.
+//! Sortie : c'est le thread `upmix` qui change la sortie par défaut
+//! ([`take_output`]), car il la remplace déjà par la carte virtuelle ; deux
+//! threads qui l'écrivent se battraient. Sortie et HDR d'avant sont notés sur
+//! disque avant tout changement, pour être rétablis même après un plantage.
+
+use super::upmix_engine::SharedStatus;
+use super::{hdr, policy, process};
+use crate::config::{self, Config};
+use crate::rules::{Saved, Tracker, Wanted};
+use crate::upmix::Mode;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_secs(1);
+/// La fenêtre d'options a demandé l'état des écrans il y a moins que ça.
+const WATCH: Duration = Duration::from_secs(5);
+/// Une sortie HDMI disparaît un instant quand le HDR change : la demande
+/// attend son retour.
+const OUTPUT_WAIT: Duration = Duration::from_secs(15);
+/// Applis proposées dans les options.
+const MAX_APPS: usize = 8;
+
+struct Live {
+    wanted: Wanted,
+    /// L'utilisateur a changé le réglage à la main pendant la règle : son
+    /// choix passe devant jusqu'à la fin de celle-ci.
+    skip_upmix: bool,
+    skip_awake: bool,
+    /// Sortie à mettre par défaut, et date de la demande.
+    output: Option<(String, Instant)>,
+    /// Applis entendues, la plus récente d'abord.
+    heard: Vec<String>,
+    /// Nombre d'écrans compatibles HDR, si quelqu'un l'a demandé.
+    screens: Option<usize>,
+    watched: Option<Instant>,
+    hdr_failed: bool,
+    stopping: bool,
+}
+
+static LIVE: Mutex<Live> = Mutex::new(Live {
+    wanted: Wanted {
+        apps: Vec::new(),
+        output: None,
+        upmix: None,
+        keep_awake: None,
+        hdr: false,
+    },
+    skip_upmix: false,
+    skip_awake: false,
+    output: None,
+    heard: Vec::new(),
+    screens: None,
+    watched: None,
+    hdr_failed: false,
+    stopping: false,
+});
+
+/// Ce qu'il faudra remettre. Verrouillé pendant tout changement, pour que la
+/// fermeture d'AudioPulse ne se croise pas avec le thread.
+static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+
+fn live() -> MutexGuard<'static, Live> {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Mode d'upmix à appliquer, règle comprise.
+pub fn upmix_mode(cfg: &Config) -> Mode {
+    let l = live();
+    let forced = l.wanted.upmix.filter(|_| !l.skip_upmix);
+    forced.unwrap_or_else(|| Mode::parse(&cfg.upmix.mode))
+}
+
+pub fn keep_awake(cfg: &Config) -> bool {
+    let l = live();
+    let forced = l.wanted.keep_awake.filter(|_| !l.skip_awake);
+    forced.unwrap_or(cfg.output.keep_awake)
+}
+
+/// L'utilisateur vient de choisir lui-même un mode d'upmix.
+pub fn user_chose_upmix() {
+    live().skip_upmix = true;
+}
+
+pub fn user_chose_awake() {
+    live().skip_awake = true;
+}
+
+/// AudioPulse se ferme : plus personne ne doit changer la sortie.
+pub fn stopping() -> bool {
+    live().stopping
+}
+
+/// Sortie demandée par une règle, si elle est branchée (`active`).
+pub fn take_output(active: impl Fn(&str) -> bool) -> Option<String> {
+    let mut l = live();
+    let (id, since) = l.output.as_ref()?;
+    if active(id) {
+        return l.output.take().map(|(id, _)| id);
+    }
+    if since.elapsed() > OUTPUT_WAIT {
+        l.output = None;
+    }
+    None
+}
+
+/// Applis qui jouent du son, relevées par la collecte.
+pub fn heard(pids: impl Iterator<Item = u32>) {
+    let mut names: Vec<String> = pids
+        .filter(|p| *p != std::process::id())
+        .filter_map(process::exe_name)
+        .collect();
+    let mut l = live();
+    names.retain(|n| !l.heard.iter().any(|h| h.eq_ignore_ascii_case(n)));
+    for n in names {
+        if !l.heard.iter().any(|h| h.eq_ignore_ascii_case(&n)) {
+            l.heard.insert(0, n);
+        }
+    }
+    l.heard.truncate(MAX_APPS);
+}
+
+/// État lu par la fenêtre d'options.
+pub struct Info {
+    pub heard: Vec<String>,
+    pub running: Vec<String>,
+    pub screens: Option<usize>,
+    pub hdr_failed: bool,
+    /// Mode d'upmix imposé en ce moment par une règle.
+    pub upmix: Option<Mode>,
+}
+
+pub fn info() -> Info {
+    let mut l = live();
+    l.watched = Some(Instant::now());
+    Info {
+        heard: l.heard.clone(),
+        running: l.wanted.apps.clone(),
+        screens: l.screens,
+        hdr_failed: l.hdr_failed,
+        upmix: l.wanted.upmix.filter(|_| !l.skip_upmix),
+    }
+}
+
+fn state_path(config: &Path) -> PathBuf {
+    config.with_file_name("rules-state.json")
+}
+
+fn load(config: &Path) -> Saved {
+    std::fs::read_to_string(state_path(config))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn store(config: &Path, s: &Saved) {
+    let p = state_path(config);
+    if *s == Saved::default() {
+        let _ = std::fs::remove_file(p);
+    } else if let Ok(t) = serde_json::to_string(s) {
+        let _ = std::fs::write(p, t);
+    }
+}
+
+/// Active le HDR des écrans compatibles, ou l'éteint sur ceux qu'AudioPulse
+/// avait allumés. Renvoie `false` si Windows a refusé.
+fn apply_hdr(config: &Path, s: &mut Saved, want: bool) -> bool {
+    if want == s.hdr {
+        return true;
+    }
+    let screens = hdr::screens();
+    if want {
+        // Aucun écran compatible allumé : on réessaie au prochain passage,
+        // une télé peut être allumée après l'appli.
+        if screens.is_empty() {
+            return true;
+        }
+        let off: Vec<_> = screens.iter().filter(|x| !x.on).collect();
+        s.hdr = true;
+        s.hdr_screens = off.iter().map(|x| x.path.clone()).collect();
+        store(config, s);
+        let done: Vec<String> = off
+            .iter()
+            .filter(|x| hdr::set(x, true))
+            .map(|x| x.path.clone())
+            .collect();
+        let ok = done.len() == s.hdr_screens.len();
+        s.hdr_screens = done;
+        ok
+    } else {
+        let mine = std::mem::take(&mut s.hdr_screens);
+        s.hdr = false;
+        let mut ok = true;
+        for x in screens.iter().filter(|x| x.on && mine.contains(&x.path)) {
+            ok &= hdr::set(x, false);
+        }
+        ok
+    }
+}
+
+/// Une règle en cours ? Compare aussi le chemin si la règle en donne un.
+fn is_open(r: &crate::rules::Rule, list: &[(String, u32)]) -> bool {
+    let exe = r.exe();
+    list.iter().filter(|(n, _)| *n == exe).any(|(_, pid)| {
+        !r.wants_path()
+            || process::exe_path(*pid)
+                .is_some_and(|p| p.to_lowercase() == r.app.replace('/', "\\").to_lowercase())
+    })
+}
+
+pub fn run(path: PathBuf, status: SharedStatus) {
+    let mut cfg = config::load_or_create(&path).0;
+    let mut mtime = config::modified(&path);
+    let mut tracker = Tracker::default();
+    if let Ok(mut s) = SAVED.lock() {
+        *s = Some(load(&path));
+    }
+    loop {
+        let m = config::modified(&path);
+        if m != mtime {
+            // Fichier invalide, ou vide car en cours d'écriture : on garde les
+            // règles connues plutôt que de tout remettre à zéro.
+            let ok = std::fs::read_to_string(&path)
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .and_then(|t| Config::parse(&t).ok());
+            if let Some(c) = ok {
+                cfg = c;
+                mtime = m;
+            }
+        }
+        let wanted = if cfg.rules.iter().any(|r| r.enabled) {
+            let list = process::list();
+            tracker.update(&cfg.rules, |r| is_open(r, &list), Instant::now())
+        } else {
+            Wanted::default()
+        };
+
+        let watched = {
+            let mut l = live();
+            if wanted.upmix != l.wanted.upmix {
+                l.skip_upmix = false;
+            }
+            if wanted.keep_awake != l.wanted.keep_awake {
+                l.skip_awake = false;
+            }
+            if l.wanted != wanted {
+                l.wanted = wanted.clone();
+            }
+            l.watched.is_some_and(|t| t.elapsed() < WATCH)
+        };
+        if watched {
+            let n = hdr::screens().len();
+            live().screens = Some(n);
+        }
+
+        if let Ok(mut g) = SAVED.lock() {
+            if stopping() {
+                return;
+            }
+            let s = g.get_or_insert_with(Saved::default);
+            let before = s.clone();
+            // La sortie d'abord : couper le HDR fait disparaître un instant
+            // la sortie HDMI.
+            if wanted.output.is_some() || s.output.is_some() {
+                let (current, present) = status
+                    .lock()
+                    .map(|u| {
+                        let w = wanted.output.as_deref();
+                        let p = u.outputs.iter().any(|(id, _)| Some(id.as_str()) == w);
+                        (u.real.clone(), p)
+                    })
+                    .unwrap_or_default();
+                let change = s.plan_output(wanted.output.as_deref(), present, current.as_deref());
+                if *s != before {
+                    store(&path, s);
+                }
+                if let Some(id) = change {
+                    live().output = Some((id, Instant::now()));
+                }
+            }
+            if wanted.hdr != s.hdr {
+                let ok = apply_hdr(&path, s, wanted.hdr);
+                store(&path, s);
+                live().hdr_failed = !ok;
+            }
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// À la fermeture d'AudioPulse, après l'arrêt de l'upmix : remet la sortie et
+/// le HDR d'avant les règles.
+pub fn shutdown(config: &Path, status: &SharedStatus) {
+    let Ok(mut g) = SAVED.lock() else { return };
+    let Some(mut s) = g.take() else { return };
+    if s == Saved::default() {
+        return;
+    }
+    let current = status.lock().ok().and_then(|u| u.real.clone());
+    if let Some(id) = s.plan_output(None, false, current.as_deref()) {
+        let _ = policy::set_default_output(&id);
+    }
+    apply_hdr(config, &mut s, false);
+    // Sortie inconnue pour l'instant : elle reste notée pour la prochaine fois.
+    store(config, &s);
+}
+
+/// À appeler avant toute remise en état : les threads ne changent plus rien.
+pub fn stop() {
+    live().stopping = true;
+}

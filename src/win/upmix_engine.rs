@@ -13,7 +13,7 @@
 //! Thread à part, prioritaire (MMCSS « Pro Audio ») : la collecte peut
 //! bloquer plusieurs secondes sur VLC ou MPC.
 
-use super::{policy, wasapi};
+use super::{policy, rules, wasapi};
 use crate::channels::{self, Layout};
 use crate::config::{self, Config};
 use crate::upmix::{self, DriftBuffer, Mode, Params, Router};
@@ -59,6 +59,10 @@ pub struct UpmixStatus {
     /// (ID de la vraie sortie, ID de « CABLE Input ») pendant l'upmix.
     pub route: Option<(String, String)>,
     pub error: Option<String>,
+    /// ID de la vraie sortie, avec ou sans upmix.
+    pub real: Option<String>,
+    /// Sorties branchées (ID, nom), sans la carte virtuelle.
+    pub outputs: Vec<(String, String)>,
 }
 
 pub type SharedStatus = Arc<Mutex<UpmixStatus>>;
@@ -378,6 +382,28 @@ fn save_device(path: &Path, cfg: &mut Config, id: &str) {
     }
 }
 
+fn is_active(en: &IMMDeviceEnumerator, id: &str) -> bool {
+    unsafe {
+        en.GetDevice(&windows::core::HSTRING::from(id))
+            .and_then(|d| d.GetState())
+            .is_ok_and(|st| st == DEVICE_STATE_ACTIVE)
+    }
+}
+
+/// Sorties branchées : (ID, nom), sans la carte virtuelle.
+fn outputs(en: &IMMDeviceEnumerator, cable_id: Option<&str>) -> Vec<(String, String)> {
+    unsafe {
+        let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        (0..col.GetCount().unwrap_or(0))
+            .filter_map(|i| col.Item(i).ok())
+            .map(|d| (device_id(&d), wasapi::friendly_name(&d).unwrap_or_default()))
+            .filter(|(id, _)| !id.is_empty() && Some(id.as_str()) != cable_id)
+            .collect()
+    }
+}
+
 fn restore(real_id: &str) {
     if !real_id.is_empty() {
         let _ = policy::set_default_output(real_id);
@@ -387,26 +413,11 @@ fn restore(real_id: &str) {
 /// Rend la vraie sortie ; si elle a disparu (débranchée), prend la première
 /// autre sortie active pour ne pas laisser Windows muet sur la carte virtuelle.
 fn restore_or_fallback(en: &IMMDeviceEnumerator, real_id: &str, cable_id: Option<&str>) {
-    let active = |id: &str| unsafe {
-        en.GetDevice(&windows::core::HSTRING::from(id))
-            .and_then(|d| d.GetState())
-            .is_ok_and(|st| st == DEVICE_STATE_ACTIVE)
-    };
-    if !real_id.is_empty() && active(real_id) && policy::set_default_output(real_id).is_ok() {
+    if !real_id.is_empty() && is_active(en, real_id) && policy::set_default_output(real_id).is_ok()
+    {
         return;
     }
-    let other = unsafe {
-        en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            .ok()
-            .and_then(|col| {
-                let n = col.GetCount().ok()?;
-                (0..n)
-                    .filter_map(|i| col.Item(i).ok())
-                    .map(|d| device_id(&d))
-                    .find(|id| Some(id.as_str()) != cable_id && !id.is_empty())
-            })
-    };
-    if let Some(id) = other {
+    if let Some((id, _)) = outputs(en, cable_id).into_iter().next() {
         let _ = policy::set_default_output(&id);
     }
 }
@@ -431,18 +442,34 @@ pub fn run(path: PathBuf, status: SharedStatus) {
     let mut retry_at: Option<Instant> = None;
     loop {
         if Instant::now() >= next_check {
+            if rules::stopping() {
+                return;
+            }
             next_check = Instant::now() + CHECK_EVERY;
             let m = config::modified(&path);
             if m != mtime {
                 mtime = m;
                 cfg = config::load_or_create(&path).0;
             }
-            let mode = Mode::parse(&cfg.upmix.mode);
+            let mode = rules::upmix_mode(&cfg);
             let cable = find_cable(&en);
-            let default = unsafe { en.GetDefaultAudioEndpoint(eRender, eMultimedia) }.ok();
+            let default = || unsafe { en.GetDefaultAudioEndpoint(eRender, eMultimedia) }.ok();
+            let cable_id = cable.as_ref().map(|c| c.render_id.as_str());
+            // Une règle demande une autre sortie. Pendant l'upmix, la carte
+            // virtuelle reste la sortie par défaut : seule la vraie change.
+            if let Some(id) = rules::take_output(|id| is_active(&en, id)) {
+                let now = default().as_ref().map(device_id).unwrap_or_default();
+                if cable_id == Some(now.as_str()) {
+                    active = None;
+                    retry_at = None;
+                    save_device(&path, &mut cfg, &id);
+                } else if now != id {
+                    let _ = policy::set_default_output(&id);
+                }
+            }
+            let default = default();
             let default_id = default.as_ref().map(device_id).unwrap_or_default();
             let on_cable = cable.as_ref().is_some_and(|c| c.render_id == default_id);
-            let cable_id = cable.as_ref().map(|c| c.render_id.as_str());
 
             // Sortie changée à la main pendant l'upmix : on la suit.
             if active.is_some() && !on_cable {
@@ -522,7 +549,10 @@ pub fn run(path: PathBuf, status: SharedStatus) {
                 save_device(&path, &mut cfg, "");
             }
 
+            let outputs = outputs(&en, cable_id);
             if let Ok(mut s) = status.lock() {
+                s.real = real.as_ref().map(|(_, id)| id.clone());
+                s.outputs = outputs;
                 s.cable = cable.is_some();
                 s.can_x2 = can_x2;
                 s.can_x3 = can_x3;

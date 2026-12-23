@@ -17,6 +17,8 @@ pub struct Config {
     pub output: OutputConfig,
     pub upmix: UpmixConfig,
     pub update: UpdateConfig,
+    /// Réglages appliqués tant qu'une appli tourne.
+    pub rules: Vec<crate::rules::Rule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +144,7 @@ impl Default for Config {
             output: OutputConfig::default(),
             upmix: UpmixConfig::default(),
             update: UpdateConfig::default(),
+            rules: Vec::new(),
         }
     }
 }
@@ -205,7 +208,7 @@ impl Config {
             SourcePriority::Mpc => "mpc",
             SourcePriority::Windows => "windows",
         };
-        format!(
+        let mut text = format!(
             r#"# AudioPulse Tray : configuration. Plus simple : clic droit sur l'icône › Options.
 # Relue automatiquement à chaque enregistrement.
 
@@ -287,6 +290,11 @@ device = "{up_dev}"
 # (une requête vers api.github.com, rien d'autre n'est envoyé).
 # La mise à jour elle-même ne se fait que sur ton clic, depuis le menu.
 check = {update_check}
+
+# Règles par appli : tant que l'appli tourne, ces réglages remplacent les autres,
+# puis tout revient comme avant. Le plus simple : Options › Règles.
+# app : « jeu.exe », ou le chemin complet. Un réglage absent = ne pas changer.
+# upmix : "off" | "x2" | "x3". hdr = true : HDR sur les écrans compatibles.
 "#,
             poll = self.poll_interval_ms,
             speakers = esc(&self.speakers),
@@ -310,7 +318,31 @@ check = {update_check}
             x3_db = self.upmix.x3_db,
             up_lfe = self.upmix.lfe,
             up_dev = esc(&self.upmix.device),
-        )
+        );
+        for r in &self.rules {
+            text.push_str(&format!(
+                "\n[[rules]]\napp = \"{}\"\nenabled = {}\n",
+                esc(&r.app),
+                r.enabled
+            ));
+            if !r.output.is_empty() {
+                text.push_str(&format!(
+                    "output = \"{}\"\noutput_name = \"{}\"\n",
+                    esc(&r.output),
+                    esc(&r.output_name)
+                ));
+            }
+            if !r.upmix.is_empty() {
+                text.push_str(&format!("upmix = \"{}\"\n", esc(&r.upmix)));
+            }
+            if let Some(k) = r.keep_awake {
+                text.push_str(&format!("keep_awake = {k}\n"));
+            }
+            if r.hdr {
+                text.push_str("hdr = true\n");
+            }
+        }
+        text
     }
 }
 
@@ -384,6 +416,22 @@ mod tests {
         c.upmix.x2_db = -3.0;
         c.upmix.lfe = false;
         c.upmix.device = "{0.0.0.00000000}.{abc}".into();
+        c.rules = vec![
+            crate::rules::Rule {
+                app: r"D:\Jeux\Jeu.exe".into(),
+                output: "{0.0.0.00000000}.{def}".into(),
+                output_name: "TV \"salon\" (HDMI)".into(),
+                upmix: "x2".into(),
+                keep_awake: Some(false),
+                hdr: true,
+                ..Default::default()
+            },
+            crate::rules::Rule {
+                app: "vlc.exe".into(),
+                enabled: false,
+                ..Default::default()
+            },
+        ];
         let back = Config::parse(&c.to_toml()).unwrap();
         assert_eq!(back, c);
     }

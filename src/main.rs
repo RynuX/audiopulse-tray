@@ -16,6 +16,7 @@ mod model;
 mod mpc;
 mod openfile;
 mod options;
+mod rules;
 mod surround;
 mod update;
 mod upmix;

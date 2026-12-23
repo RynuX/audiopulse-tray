@@ -11,7 +11,7 @@ use super::icon::{self, IconSpec};
 use super::options;
 use super::upmix_engine;
 use super::util::{self, copy_wide, wide};
-use super::{openfiles, process, wasapi::Wasapi};
+use super::{openfiles, process, rules, wasapi::Wasapi};
 use crate::analysis::{self, Inputs, PlayerProbe};
 use crate::config::{self, Config, SourcePriority};
 use crate::history::Tracker;
@@ -235,6 +235,11 @@ pub fn run() {
             let path = with_app(|a| a.config_path.clone()).unwrap_or_default();
             if let Some(shared) = shared_of_app() {
                 let status = shared.upmix.clone();
+                let rules_path = path.clone();
+                let _ = std::thread::Builder::new()
+                    .name("regles".into())
+                    .spawn(move || rules::run(rules_path, status));
+                let status = shared.upmix.clone();
                 let _ = std::thread::Builder::new()
                     .name("upmix".into())
                     .spawn(move || upmix_engine::run(path, status));
@@ -250,8 +255,10 @@ pub fn run() {
 
         if let Some(mut app) = APP.with(|a| a.borrow_mut().take()) {
             app.remove_tray_icon();
+            rules::stop();
             // L'upmix tournait : la vraie sortie redevient celle par défaut.
             upmix_engine::shutdown(&app.shared.upmix);
+            rules::shutdown(&app.config_path, &app.shared.upmix);
             let _ = app.tx.send(Cmd::Quit);
             if let Some(h) = app.worker.take() {
                 let _ = h.join();
@@ -668,8 +675,9 @@ fn show_menu() {
         return;
     };
     let menu_cfg = config::load_or_create(&path).0;
-    let keep_awake = menu_cfg.output.keep_awake;
-    let up_mode = Mode::parse(&menu_cfg.upmix.mode);
+    // Ce qui s'applique vraiment, règle par appli comprise.
+    let keep_awake = rules::keep_awake(&menu_cfg);
+    let up_mode = rules::upmix_mode(&menu_cfg);
     let up = with_app(|a| a.shared.upmix.lock().map(|u| u.clone()).unwrap_or_default())
         .unwrap_or_default();
     let vlc_installed = vlc_module::installed();
@@ -950,6 +958,7 @@ pub(super) fn upmix_dialog(hwnd: HWND, path: &std::path::Path, current: Mode, mo
     }
     cfg.upmix.mode = mode.key().into();
     let _ = config::save(path, &cfg);
+    rules::user_chose_upmix();
 }
 
 /// Active ou coupe le flux de silence, en expliquant à quoi il sert.
@@ -982,6 +991,7 @@ fn keep_awake_dialog(hwnd: HWND, path: &std::path::Path, on: bool) {
     }
     cfg.output.keep_awake = !on;
     let _ = config::save(path, &cfg);
+    rules::user_chose_awake();
 }
 
 fn about_text() -> String {
@@ -1194,6 +1204,7 @@ fn collector(
                     ..Default::default()
                 },
             };
+            rules::heard(win.apps.iter().map(|a| a.pid));
             if win.peaks.iter().any(|p| *p > analysis::ACTIVE_THRESHOLD) {
                 last_sound = Instant::now();
             }

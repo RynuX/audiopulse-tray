@@ -14,7 +14,7 @@
 //! Thread à part (MTA COM), indépendant de la collecte : celle-ci peut
 //! bloquer quelques secondes sur VLC ou MPC, ce qui viderait le tampon.
 
-use super::wasapi;
+use super::{rules, wasapi};
 use crate::config;
 use crate::model::Port;
 use std::path::PathBuf;
@@ -159,7 +159,7 @@ pub fn run(path: PathBuf) {
         return;
     };
     let mut mtime = None;
-    let mut enabled = false;
+    let mut cfg = config::Config::default();
     let mut stream: Option<Stream> = None;
     let mut next_check = Instant::now();
     let mut retry_at: Option<Instant> = None;
@@ -169,9 +169,9 @@ pub fn run(path: PathBuf) {
             let m = config::modified(&path);
             if m != mtime || mtime.is_none() {
                 mtime = m;
-                enabled = config::load_or_create(&path).0.output.keep_awake;
+                cfg = config::load_or_create(&path).0;
             }
-            let want = enabled && user_idle() < IDLE_RELEASE;
+            let want = rules::keep_awake(&cfg) && user_idle() < IDLE_RELEASE;
             let target = if want { digital_default(&en) } else { None };
             match target {
                 None => {
