@@ -97,6 +97,8 @@ pub struct PlayerStatus {
     pub active: Option<usize>,
     /// Fichier local en lecture, pour en lire les détails (débit, résolution).
     pub file: Option<String>,
+    /// Format HDR de l'image, lu dans ce fichier.
+    pub video: crate::video::VideoHdr,
 }
 
 impl PlayerStatus {
@@ -458,6 +460,8 @@ pub struct Snapshot {
     pub menu_header: String,
     /// Derniers changements de format (heure, description), du plus récent au plus ancien.
     pub history: Vec<(String, String)>,
+    /// Badges HDR de l'en-tête : (nom, allumé).
+    pub hdr: Vec<(&'static str, bool)>,
     /// Notification à afficher (titre, texte), calculée par le collecteur.
     pub notify: Option<(String, String)>,
     /// Numéro de la notification, pour ne l'afficher qu'une fois.
@@ -497,6 +501,7 @@ impl Snapshot {
             summary: msg.into(),
             menu_header: msg.into(),
             history: Vec::new(),
+            hdr: Vec::new(),
             notify: None,
             notify_id: 0,
             sig: Signature::default(),

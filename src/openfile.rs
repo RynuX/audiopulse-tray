@@ -93,6 +93,7 @@ pub fn status(exe: &str, path: &str, file: &MediaAudio) -> PlayerStatus {
         track_note,
         active: None,
         file: Some(path.to_string()),
+        video: file.video,
     }
 }
 
@@ -130,6 +131,7 @@ mod tests {
         let m = MediaAudio {
             tracks: vec![t.clone(), t.clone()],
             in_order: vec![t.clone(), t],
+            video: Default::default(),
         };
         let s = status("Video.UI.exe", r"D:\Films\x.mkv", &m);
         assert_eq!(s.player, "Films & TV");

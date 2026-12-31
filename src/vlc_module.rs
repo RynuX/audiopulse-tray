@@ -150,6 +150,7 @@ pub fn uri_to_path(uri: &str) -> Option<String> {
 /// Complète les pistes données par VLC avec celles lues dans le fichier
 /// (débit, mode, résolution, DTS-HD) : même ordre que le fichier.
 pub fn enrich(st: &mut PlayerStatus, file: &crate::media::MediaAudio) {
+    st.video = file.video;
     let mut used = vec![false; file.in_order.len()];
     let same_order = file.in_order.len() == st.audio.len();
     for (i, a) in st.audio.iter_mut().enumerate() {
@@ -468,6 +469,7 @@ mod tests {
     fn enrich_from_file() {
         let mut s = parse_now(NOW).unwrap();
         let file = crate::media::MediaAudio {
+            video: Default::default(),
             tracks: Vec::new(),
             in_order: vec![
                 crate::model::AudioStream {
@@ -504,6 +506,7 @@ mod tests {
             a.channel_mask = None;
         }
         let file = crate::media::MediaAudio {
+            video: Default::default(),
             tracks: Vec::new(),
             in_order: vec![
                 crate::model::AudioStream {

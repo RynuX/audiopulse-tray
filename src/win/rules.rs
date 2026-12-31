@@ -10,14 +10,14 @@
 use super::upmix_engine::SharedStatus;
 use super::{hdr, policy, process};
 use crate::config::{self, Config};
-use crate::rules::{Saved, Tracker, Wanted};
+use crate::rules::{Saved, ScreenInfo, Tracker, Wanted};
 use crate::upmix::Mode;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(1);
-/// La fenêtre d'options a demandé l'état des écrans il y a moins que ça.
+/// Une fenêtre a demandé l'état des écrans il y a moins que ça.
 const WATCH: Duration = Duration::from_secs(5);
 /// Une sortie HDMI disparaît un instant quand le HDR change : la demande
 /// attend son retour.
@@ -35,8 +35,10 @@ struct Live {
     output: Option<(String, Instant)>,
     /// Applis entendues, la plus récente d'abord.
     heard: Vec<String>,
-    /// Nombre d'écrans compatibles HDR, si quelqu'un l'a demandé.
-    screens: Option<usize>,
+    /// Écrans compatibles HDR, si quelqu'un l'a demandé.
+    screens: Option<Vec<ScreenInfo>>,
+    /// Changements demandés à la main : (écran, HDR).
+    asks: Vec<(String, bool)>,
     watched: Option<Instant>,
     hdr_failed: bool,
     stopping: bool,
@@ -55,10 +57,14 @@ static LIVE: Mutex<Live> = Mutex::new(Live {
     output: None,
     heard: Vec::new(),
     screens: None,
+    asks: Vec::new(),
     watched: None,
     hdr_failed: false,
     stopping: false,
 });
+
+/// Réveille le thread sans attendre son prochain passage.
+static WAKE: Condvar = Condvar::new();
 
 /// Ce qu'il faudra remettre. Verrouillé pendant tout changement, pour que la
 /// fermeture d'AudioPulse ne se croise pas avec le thread.
@@ -128,7 +134,7 @@ pub fn heard(pids: impl Iterator<Item = u32>) {
 pub struct Info {
     pub heard: Vec<String>,
     pub running: Vec<String>,
-    pub screens: Option<usize>,
+    pub screens: Option<Vec<ScreenInfo>>,
     pub hdr_failed: bool,
     /// Mode d'upmix imposé en ce moment par une règle.
     pub upmix: Option<Mode>,
@@ -136,14 +142,88 @@ pub struct Info {
 
 pub fn info() -> Info {
     let mut l = live();
-    l.watched = Some(Instant::now());
+    watch(&mut l);
     Info {
         heard: l.heard.clone(),
         running: l.wanted.apps.clone(),
-        screens: l.screens,
+        screens: l.screens.clone(),
         hdr_failed: l.hdr_failed,
         upmix: l.wanted.upmix.filter(|_| !l.skip_upmix),
     }
+}
+
+/// Demande un état des écrans à jour, tout de suite si personne ne regardait.
+fn watch(l: &mut Live) {
+    if l.watched.is_none_or(|t| t.elapsed() >= WATCH) {
+        WAKE.notify_one();
+    }
+    l.watched = Some(Instant::now());
+}
+
+/// Un écran est-il en HDR ? Dernier état connu si `fresh` est faux.
+pub fn hdr_on(fresh: bool) -> Option<bool> {
+    let mut l = live();
+    if fresh {
+        watch(&mut l);
+    }
+    l.screens.as_ref().map(|v| v.iter().any(|s| s.on))
+}
+
+/// Écrans compatibles HDR, tels que Windows les décrit maintenant.
+pub fn screens() -> Vec<ScreenInfo> {
+    hdr::screens()
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| ScreenInfo {
+            name: if s.name.trim().is_empty() {
+                format!("Écran {}", i + 1)
+            } else {
+                s.name
+            },
+            path: s.path,
+            on: s.on,
+        })
+        .collect()
+}
+
+/// L'utilisateur active ou coupe le HDR d'un écran. Fait par le thread des
+/// règles : l'écran peut mettre une seconde ou deux à changer de mode.
+pub fn set_hdr(screen: &str, on: bool) {
+    let mut l = live();
+    l.asks.push((screen.to_string(), on));
+    // Affiché aussitôt ; le prochain relevé corrige si Windows a refusé.
+    for s in l.screens.iter_mut().flatten().filter(|s| s.path == screen) {
+        s.on = on;
+    }
+    WAKE.notify_one();
+}
+
+/// Applique les demandes faites à la main. Un écran choisi ainsi n'est plus
+/// remis comme avant à la fin d'une règle.
+fn apply_asks(config: &Path) {
+    let asks = std::mem::take(&mut live().asks);
+    if asks.is_empty() {
+        return;
+    }
+    let mut ok = true;
+    if let Ok(mut g) = SAVED.lock() {
+        if stopping() {
+            return;
+        }
+        let s = g.get_or_insert_with(Saved::default);
+        let screens = hdr::screens();
+        for (path, on) in &asks {
+            if s.hdr_screens.contains(path) {
+                s.hdr_screens.retain(|p| p != path);
+                store(config, s);
+            }
+            ok &= screens
+                .iter()
+                .find(|x| x.path == *path)
+                .is_some_and(|x| x.on == *on || hdr::set(x, *on));
+        }
+    }
+    live().hdr_failed = !ok;
 }
 
 fn state_path(config: &Path) -> PathBuf {
@@ -253,9 +333,14 @@ pub fn run(path: PathBuf, status: SharedStatus) {
             }
             l.watched.is_some_and(|t| t.elapsed() < WATCH)
         };
+        apply_asks(&path);
         if watched {
-            let n = hdr::screens().len();
-            live().screens = Some(n);
+            let v = screens();
+            let mut l = live();
+            // Une demande arrivée entre-temps est déjà affichée.
+            if l.asks.is_empty() {
+                l.screens = Some(v);
+            }
         }
 
         if let Ok(mut g) = SAVED.lock() {
@@ -289,7 +374,10 @@ pub fn run(path: PathBuf, status: SharedStatus) {
                 live().hdr_failed = !ok;
             }
         }
-        std::thread::sleep(TICK);
+        let l = live();
+        if l.asks.is_empty() {
+            let _ = WAKE.wait_timeout(l, TICK);
+        }
     }
 }
 

@@ -139,6 +139,7 @@ pub fn parse_status(json: &str) -> Result<PlayerStatus, String> {
         track_note,
         active: None,
         file: None,
+        video: Default::default(),
     })
 }
 

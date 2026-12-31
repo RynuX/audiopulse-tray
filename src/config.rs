@@ -130,6 +130,8 @@ pub struct UiConfig {
     pub silence_after_s: u64,
     /// Notification Windows quand la sortie change ou que le format se dégrade.
     pub notifications: bool,
+    /// Badges HDR, HDR10+, Dolby Vision en haut de la fenêtre de détail.
+    pub show_hdr: bool,
 }
 
 impl Default for Config {
@@ -168,6 +170,7 @@ impl Default for UiConfig {
             show_device_name: true,
             silence_after_s: 5,
             notifications: true,
+            show_hdr: true,
         }
     }
 }
@@ -250,6 +253,8 @@ silence_after_s = {silence}
 # Notification quand la sortie change, que des canaux sont fusionnés
 # ou envoyés sans enceinte, ou que le format de sortie baisse.
 notifications = {notif}
+# Badges HDR, HDR10+, Dolby Vision en haut de la fenêtre de détail.
+show_hdr = {show_hdr}
 
 [analysis]
 # Écoute la sortie Windows (capture « loopback », rien n'est enregistré) pour
@@ -307,6 +312,7 @@ check = {update_check}
             mpc_timeout = self.mpc.timeout_ms,
             mpc_read = self.mpc.read_files,
             notif = self.ui.notifications,
+            show_hdr = self.ui.show_hdr,
             show_sr = self.ui.show_sample_rate,
             show_dev = self.ui.show_device_name,
             silence = self.ui.silence_after_s,
