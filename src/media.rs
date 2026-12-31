@@ -1,4 +1,4 @@
-//! Lecture des pistes audio d'un fichier vidéo (Matroska/MKV/WebM et
+//! Lecture des pistes audio (et du format HDR de l'image) d'un fichier vidéo (Matroska/MKV/WebM et
 //! MP4/MOV), sans dépendance externe. Sert au collecteur MPC, dont
 //! l'interface web ne donne que le chemin du fichier.
 //!
@@ -8,6 +8,7 @@
 
 use crate::channels::{self, BL, BR, FC, FL, FR, LFE, SL, SR};
 use crate::model::{AudioStream, Codec};
+use crate::video::{self, Transfer, VideoHdr};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -21,6 +22,8 @@ pub struct MediaAudio {
     pub tracks: Vec<AudioStream>,
     /// Les mêmes, dans l'ordre du fichier (celui des pistes de VLC).
     pub in_order: Vec<AudioStream>,
+    /// Format HDR de la première piste vidéo.
+    pub video: VideoHdr,
 }
 
 pub fn inspect(path: &Path) -> Result<MediaAudio, String> {
@@ -87,6 +90,89 @@ mod mkv {
     const SIMPLE_BLOCK: u32 = 0xA3;
     const BLOCK_GROUP: u32 = 0xA0;
     const BLOCK: u32 = 0xA1;
+    const CODEC_PRIVATE: u32 = 0x63A2;
+    const VIDEO: u32 = 0xE0;
+    const COLOUR: u32 = 0x55B0;
+    const TRANSFER: u32 = 0x55BA;
+    const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+    const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+
+    /// Première piste vidéo.
+    struct VideoTrack {
+        number: u64,
+        hdr: VideoHdr,
+        frame: Option<video::Frame>,
+    }
+
+    fn parse_video(buf: &[u8]) -> Option<VideoTrack> {
+        let entry = children(buf)
+            .into_iter()
+            .filter(|(id, _)| *id == TRACK_ENTRY)
+            .map(|(_, e)| children(e))
+            .find(|e| e.iter().any(|(id, d)| *id == TRACK_TYPE && uint(d) == 1))?;
+        let get = |want: u32| entry.iter().find(|(id, _)| *id == want).map(|(_, d)| *d);
+        let mut hdr = VideoHdr::default();
+        if let Some(colour) =
+            get(VIDEO).and_then(|v| children(v).into_iter().find(|(id, _)| *id == COLOUR))
+        {
+            for (id, d) in children(colour.1) {
+                if id == TRANSFER {
+                    hdr.transfer = Transfer::from_code(uint(d));
+                }
+            }
+        }
+        // Configuration Dolby Vision : « dvcC » ou « dvvC ».
+        hdr.dolby_vision = entry
+            .iter()
+            .filter(|(id, _)| *id == BLOCK_ADDITION_MAPPING)
+            .flat_map(|(_, d)| children(d))
+            .any(|(id, d)| {
+                let t = (uint(d) as u32).to_be_bytes();
+                id == BLOCK_ADD_ID_TYPE && (&t == b"dvcC" || &t == b"dvvC")
+            });
+        let frame = match string(get(CODEC_ID)?).as_str() {
+            "V_MPEGH/ISO/HEVC" => Some(video::hevc_config(
+                get(CODEC_PRIVATE).unwrap_or_default(),
+                &mut hdr,
+            )),
+            "V_AV1" => Some(video::Frame::Av1),
+            _ => None,
+        };
+        Some(VideoTrack {
+            number: uint(get(TRACK_NUMBER)?),
+            hdr,
+            frame,
+        })
+    }
+
+    /// Cherche la première image de la piste vidéo et y lit les annonces HDR.
+    fn scan_video(f: &mut (impl Read + Seek), start: u64, t: &mut VideoTrack) {
+        let Some(kind) = t.frame else { return };
+        let mut pos = start;
+        for _ in 0..5_000 {
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                return;
+            }
+            let Some(e) = header(f) else { return };
+            match (e.id, e.size) {
+                (CLUSTER | BLOCK_GROUP, _) => pos = e.data_start,
+                (SIMPLE_BLOCK | BLOCK, Some(size)) => {
+                    let Some((num, n, _)) = vint(f, false) else {
+                        return;
+                    };
+                    // Numéro de piste, horodatage (2), drapeaux (1).
+                    let skip = n as u64 + 3;
+                    if num == t.number && size > skip {
+                        video::scan_frame(f, e.data_start + skip, size - skip, kind, &mut t.hdr);
+                        return;
+                    }
+                    pos = e.data_start + size;
+                }
+                (_, Some(size)) => pos = e.data_start + size,
+                (_, None) => return,
+            }
+        }
+    }
 
     pub struct RawTrack {
         pub stream: AudioStream,
@@ -312,6 +398,7 @@ mod mkv {
         // Second index (en fin de fichier) quand le premier n'a pas tout.
         let mut second_seek: Option<u64> = None;
         let mut tracks: Option<Vec<RawTrack>> = None;
+        let mut video: Option<VideoTrack> = None;
         let mut tags_buf: Option<Vec<u8>> = None;
         let mut cluster_pos: Option<u64> = None;
         let mut pos = seg_start;
@@ -322,7 +409,11 @@ mod mkv {
             f.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
             let Some(e) = header(f) else { break };
             match e.id {
-                TRACKS => tracks = Some(parse_tracks(&read_elem(f, &e)?)),
+                TRACKS => {
+                    let buf = read_elem(f, &e)?;
+                    video = parse_video(&buf);
+                    tracks = Some(parse_tracks(&buf));
+                }
                 TAGS => tags_buf = read_elem(f, &e).ok(),
                 SEEK_HEAD => {
                     let buf = read_elem(f, &e)?;
@@ -364,7 +455,9 @@ mod mkv {
             Some(t) => t,
             None => {
                 let p = tracks_pos.ok_or("pistes introuvables dans l'en-tête")?;
-                parse_tracks(&read_at(f, p, TRACKS)?)
+                let buf = read_at(f, p, TRACKS)?;
+                video = parse_video(&buf);
+                parse_tracks(&buf)
             }
         };
         if let (None, Some(p)) = (tags_pos, second_seek) {
@@ -398,8 +491,11 @@ mod mkv {
         }
         if let Some(c) = cluster_pos {
             scan_frames(f, c, &mut tracks);
+            if let Some(v) = video.as_mut() {
+                scan_video(f, c, v);
+            }
         }
-        finish(tracks)
+        finish(tracks, video.map(|v| v.hdr).unwrap_or_default())
     }
 
     fn read_at(f: &mut (impl Read + Seek), at: u64, want: u32) -> Result<Vec<u8>, String> {
@@ -617,7 +713,7 @@ mod mkv {
         }
     }
 
-    fn finish(tracks: Vec<RawTrack>) -> Result<MediaAudio, String> {
+    fn finish(tracks: Vec<RawTrack>, video: VideoHdr) -> Result<MediaAudio, String> {
         if tracks.is_empty() {
             return Err("aucune piste audio".into());
         }
@@ -629,6 +725,7 @@ mod mkv {
         Ok(MediaAudio {
             tracks: sorted.into_iter().map(|(a, _)| a).collect(),
             in_order,
+            video,
         })
     }
 }
@@ -862,6 +959,65 @@ mod mp4 {
         out
     }
 
+    /// Format HDR de la première piste vidéo.
+    fn video_hdr(f: &mut (impl Read + Seek), moov: &[u8]) -> VideoHdr {
+        let mut hdr = VideoHdr::default();
+        let stbl = boxes(moov)
+            .into_iter()
+            .filter(|(k, _)| k == b"trak")
+            .filter_map(|(_, t)| child(t, b"mdia"))
+            .find(|m| child(m, b"hdlr").and_then(|h| h.get(8..12)) == Some(b"vide"))
+            .and_then(|m| child(m, b"minf"))
+            .and_then(|m| child(m, b"stbl"));
+        let Some(stbl) = stbl else { return hdr };
+        let Some((code, entry)) = child(stbl, b"stsd")
+            .and_then(|s| s.get(8..))
+            .and_then(|e| boxes(e).into_iter().next())
+        else {
+            return hdr;
+        };
+        let mut frame = None;
+        // 78 octets fixes (taille de l'image…), puis les boîtes.
+        for (k, d) in entry.get(78..).map(boxes).unwrap_or_default() {
+            match &k {
+                b"colr" if d.starts_with(b"nclx") && d.len() >= 8 => {
+                    let t = u16::from_be_bytes([d[6], d[7]]);
+                    hdr.transfer = Transfer::from_code(t as u64).or(hdr.transfer);
+                }
+                b"dvcC" | b"dvvC" => hdr.dolby_vision = true,
+                b"hvcC" => frame = Some(video::hevc_config(d, &mut hdr)),
+                b"av1C" => frame = Some(video::Frame::Av1),
+                _ => {}
+            }
+        }
+        hdr.dolby_vision |= matches!(&code, b"dvh1" | b"dvhe" | b"dav1");
+        if let (Some(kind), Some((at, len))) = (frame, first_sample(stbl)) {
+            video::scan_frame(f, at, len, kind, &mut hdr);
+        }
+        hdr
+    }
+
+    /// Place et taille de la première image dans le fichier.
+    fn first_sample(stbl: &[u8]) -> Option<(u64, u64)> {
+        let u32_at = |b: &[u8], i: usize| -> Option<u64> {
+            Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as u64)
+        };
+        let stsz = child(stbl, b"stsz")?;
+        // Taille commune à toutes les images, ou 0 et une liste.
+        let len = match u32_at(stsz, 4)? {
+            0 => u32_at(stsz, 12)?,
+            n => n,
+        };
+        let at = match child(stbl, b"stco") {
+            Some(d) => u32_at(d, 8)?,
+            None => {
+                let d = child(stbl, b"co64")?;
+                (u32_at(d, 8)? << 32) | u32_at(d, 12)?
+            }
+        };
+        Some((at, len))
+    }
+
     pub fn inspect(f: &mut (impl Read + Seek)) -> Result<MediaAudio, String> {
         let len = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         let mut pos = 0u64;
@@ -897,6 +1053,7 @@ mod mp4 {
                 return Ok(MediaAudio {
                     in_order: tracks.clone(),
                     tracks,
+                    video: video_hdr(f, &buf),
                 });
             }
             pos += size;
@@ -1083,6 +1240,105 @@ mod tests {
         assert_eq!(mkv::codec_from_id("A_AAC/MPEG4/LC"), Codec::Aac);
         assert_eq!(mkv::codec_from_id("A_PCM/INT/LIT"), Codec::Pcm);
         assert_eq!(mkv::codec_from_id("A_DTS"), Codec::Dts);
+    }
+
+    fn video_track(codec: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+        let entry = [
+            u(0xD7, 2),
+            u(0x83, 1),
+            el(0x86, codec.as_bytes()),
+            extra.concat(),
+        ]
+        .concat();
+        el(0xAE, &entry)
+    }
+
+    fn mkv_video(video: Vec<u8>, frame: &[u8]) -> VideoHdr {
+        // L'image arrive après un bloc audio, dans un BlockGroup.
+        let audio_block = el(0xA3, &[0x81, 0, 0, 0x80, 1, 2, 3]);
+        let block = [&[0x82, 0, 0, 0x80], frame].concat();
+        let cluster = el(
+            0x1F43B675,
+            &[u(0xE7, 0), audio_block, el(0xA0, &el(0xA1, &block))].concat(),
+        );
+        let tracks = el(
+            0x1654AE6B,
+            &[video, track("A_AC3", 2, 48000.0, "eng", true)].concat(),
+        );
+        let ebml = el(0x1A45DFA3, &el(0x4282, b"matroska"));
+        let file = [ebml, el(0x18538067, &[tracks, cluster].concat())].concat();
+        let m = inspect_bytes(file).unwrap();
+        assert_eq!(m.tracks.len(), 1);
+        m.video
+    }
+
+    #[test]
+    fn mkv_hdr_formats() {
+        use crate::video::tests::{dv_rpu, hdr10plus_sei};
+        const HEVC: &str = "V_MPEGH/ISO/HEVC";
+        let colour = |t: u64| el(0xE0, &el(0x55B0, &u(0x55BA, t)));
+        let dv = el(0x41E4, &el(0x41E7, b"dvvC"));
+        assert!(mkv_video(video_track(HEVC, &[colour(1)]), &[])
+            .labels()
+            .is_empty());
+        let v = |extra: &[Vec<u8>], f: &[u8]| mkv_video(video_track(HEVC, extra), f).labels();
+        assert_eq!(v(&[colour(16)], &[]), ["HDR10"]);
+        assert_eq!(v(&[colour(18)], &[]), ["HLG"]);
+        assert_eq!(v(&[colour(16), dv], &[]), ["Dolby Vision"]);
+        assert_eq!(v(&[colour(16)], &hdr10plus_sei()), ["HDR10+"]);
+        // Dolby Vision sans configuration dans le conteneur.
+        assert_eq!(
+            v(&[], &[hdr10plus_sei(), dv_rpu()].concat()),
+            ["HDR10+", "Dolby Vision"]
+        );
+    }
+
+    #[test]
+    fn mp4_hdr_formats() {
+        use crate::video::tests::hdr10plus_sei;
+        let trak = |handler: &[u8; 4], stbl: Vec<u8>| {
+            let hdlr = [&[0u8; 8][..], handler, &[0u8; 12]].concat();
+            let minf = bx(b"minf", &bx(b"stbl", &stbl));
+            bx(b"trak", &bx(b"mdia", &[bx(b"hdlr", &hdlr), minf].concat()))
+        };
+        let stsd = |e: Vec<u8>| bx(b"stsd", &[vec![0, 0, 0, 0, 0, 0, 0, 1], e].concat());
+        let run = |code: &[u8; 4], ext: Vec<u8>| {
+            let sample = hdr10plus_sei();
+            let ftyp = bx(b"ftyp", b"isom\0\0\0\0");
+            let at = (ftyp.len() + 8) as u32;
+            let video = [
+                stsd(bx(code, &[vec![0u8; 78], ext].concat())),
+                bx(
+                    b"stsz",
+                    &[[0u32, 0, 1, sample.len() as u32]
+                        .map(u32::to_be_bytes)
+                        .concat()]
+                    .concat(),
+                ),
+                bx(b"stco", &[0u32, 1, at].map(u32::to_be_bytes).concat()),
+            ]
+            .concat();
+            let moov = bx(
+                b"moov",
+                &[
+                    trak(b"vide", video),
+                    trak(b"soun", stsd(audio_entry(b"ac-3", 2, 48000, Vec::new()))),
+                ]
+                .concat(),
+            );
+            let m = inspect_bytes([ftyp, bx(b"mdat", &sample), moov].concat()).unwrap();
+            m.video.labels()
+        };
+        let colr = bx(b"colr", &[&b"nclx"[..], &[0, 9, 0, 16, 0, 9, 0]].concat());
+        let hvcc = bx(b"hvcC", &[&[0u8; 21][..], &[3, 0]].concat());
+        assert_eq!(run(b"hvc1", colr.clone()), ["HDR10"]);
+        assert_eq!(run(b"hvc1", [colr.clone(), hvcc].concat()), ["HDR10+"]);
+        assert_eq!(run(b"dvh1", Vec::new()), ["Dolby Vision"]);
+        assert_eq!(
+            run(b"hvc1", [colr, bx(b"dvcC", &[1; 24])].concat()),
+            ["Dolby Vision"]
+        );
+        assert!(run(b"avc1", Vec::new()).is_empty());
     }
 
     // --- MP4 ------------------------------------------------------------------

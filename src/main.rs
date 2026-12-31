@@ -20,6 +20,7 @@ mod rules;
 mod surround;
 mod update;
 mod upmix;
+mod video;
 mod vlc;
 mod vlc_module;
 

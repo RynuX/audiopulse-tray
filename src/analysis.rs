@@ -35,6 +35,8 @@ pub struct Inputs<'a> {
     pub win: &'a WindowsAudio,
     /// Depuis combien de temps aucun canal ne dépasse le seuil.
     pub silent_for: Duration,
+    /// Un écran est en HDR dans Windows (`None` : pas regardé).
+    pub hdr_on: Option<bool>,
 }
 
 /// Source retenue côté lecteur.
@@ -115,6 +117,14 @@ fn virtual_headset(win: &WindowsAudio, out_mask: u32) -> Option<String> {
             channels::Layout::from_mask(out_mask).label()
         )
     })
+}
+
+/// « HDR » : un écran de Windows est en HDR. Les autres décrivent le film, et
+/// restent éteints quand Windows est en SDR (l'image est alors convertie).
+fn hdr_badges(film: &[&'static str], hdr_on: Option<bool>) -> Vec<(&'static str, bool)> {
+    let windows = (hdr_on == Some(true)).then_some(("HDR", true));
+    let film = film.iter().map(|l| (*l, hdr_on != Some(false)));
+    windows.into_iter().chain(film).collect()
 }
 
 pub fn analyze(inp: &Inputs) -> Snapshot {
@@ -1004,6 +1014,25 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         summary.push_str(&format!("! {w}\n"));
     }
 
+    // ---- Badges HDR -----------------------------------------------------------
+    let film = chosen
+        .filter(|s| s.state != PlayState::Stopped)
+        .map(|s| s.video.labels())
+        .unwrap_or_default();
+    if !film.is_empty() {
+        let screen = match inp.hdr_on {
+            Some(true) => " (Windows en HDR)",
+            Some(false) => " (Windows en SDR)",
+            None => "",
+        };
+        summary.push_str(&format!("Image : {}{screen}\n", film.join(", ")));
+    }
+    let hdr = if cfg.ui.show_hdr {
+        hdr_badges(&film, inp.hdr_on)
+    } else {
+        Vec::new()
+    };
+
     // ---- Pistes du média ------------------------------------------------------
     let tracks: Vec<TrackRow> = match &source {
         Some(src) if src.status.audio.len() > 1 || src.status.active.is_some() => {
@@ -1153,6 +1182,7 @@ pub fn analyze(inp: &Inputs) -> Snapshot {
         summary,
         menu_header,
         history: Vec::new(),
+        hdr,
         notify: None,
         notify_id: 0,
         sig,
@@ -1255,6 +1285,7 @@ mod tests {
             track_note: None,
             active: None,
             file: None,
+            video: Default::default(),
             state: PlayState::Playing,
             title: Some("film.mkv".into()),
             audio: vec![AudioStream {
@@ -1305,6 +1336,7 @@ mod tests {
             players: v,
             win: w,
             silent_for: Duration::ZERO,
+            hdr_on: None,
         })
     }
 
@@ -1559,6 +1591,34 @@ mod tests {
     }
 
     #[test]
+    fn hdr_badges_follow_film_and_screen() {
+        let mut cfg = Config::default();
+        let mut players = vlc(Codec::Eac3, MASK_5_1, 48000);
+        let w = win(MASK_5_1, &[0.5; 6], &[("vlc.exe", 0.5)]);
+        let run = |cfg: &Config, players: &[PlayerProbe], hdr_on| {
+            analyze(&Inputs {
+                cfg,
+                players,
+                win: &w,
+                silent_for: Duration::ZERO,
+                hdr_on,
+            })
+        };
+        assert!(run(&cfg, &players, Some(false)).hdr.is_empty());
+        assert_eq!(run(&cfg, &players, Some(true)).hdr, [("HDR", true)]);
+        if let PlayerProbe::Ok(s) = &mut players[0] {
+            s.video.dolby_vision = true;
+        }
+        let s = run(&cfg, &players, Some(true));
+        assert_eq!(s.hdr, [("HDR", true), ("Dolby Vision", true)]);
+        let s = run(&cfg, &players, Some(false));
+        assert_eq!(s.hdr, [("Dolby Vision", false)]);
+        assert!(s.summary.contains("Image : Dolby Vision (Windows en SDR)"));
+        cfg.ui.show_hdr = false;
+        assert!(run(&cfg, &players, Some(true)).hdr.is_empty());
+    }
+
+    #[test]
     fn windows_only_and_silence() {
         let cfg = Config::default();
         let w = win(MASK_7_1, &[0.0; 8], &[]);
@@ -1567,6 +1627,7 @@ mod tests {
             players: &[],
             win: &w,
             silent_for: Duration::from_secs(10),
+            hdr_on: None,
         });
         assert_eq!(s.situation, Situation::Silence);
         assert_eq!(s.badge, "7.1");

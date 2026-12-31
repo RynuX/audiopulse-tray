@@ -67,6 +67,9 @@ const ID_UPMIX_HELP: usize = 143;
 const ID_UPDATE_INSTALL: usize = 130;
 const ID_UPDATE_CHECK: usize = 131;
 const ID_QUIT: usize = 199;
+const ID_HDR_OPTIONS: usize = 150;
+/// Un numéro par écran compatible HDR, à partir de celui-ci.
+const ID_HDR_SCREEN: usize = 200;
 
 enum Cmd {
     Refresh,
@@ -633,6 +636,10 @@ impl App {
             ID_PRIO_MPC => self.set_priority(SourcePriority::Mpc),
             ID_PRIO_WIN => self.set_priority(SourcePriority::Windows),
             ID_SETTINGS => self.open_options(),
+            ID_HDR_OPTIONS => {
+                self.open_options();
+                options::show_page(crate::options::Page::Hdr);
+            }
             ID_SOUND => unsafe {
                 ShellExecuteW(
                     None,
@@ -782,6 +789,25 @@ fn show_menu() {
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
             }
         }
+        // HDR : un interrupteur par écran compatible.
+        let screens = rules::screens();
+        if !screens.is_empty() {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, s) in screens.iter().enumerate() {
+                    let f = if s.on {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    // « & » souligne la lettre suivante dans un menu.
+                    let t = wide(&s.name.replace('&', "&&"));
+                    let _ = AppendMenuW(sub, f, ID_HDR_SCREEN + i, PCWSTR(t.as_ptr()));
+                }
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(sub, MF_STRING, ID_HDR_OPTIONS, w!("Options HDR…"));
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("HDR"));
+            }
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(MF_STRING, ID_SETTINGS, "Options…");
         add(MF_STRING, ID_SOUND, "Paramètres son de Windows");
@@ -854,6 +880,8 @@ fn show_menu() {
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
+        } else if let Some(s) = id.checked_sub(ID_HDR_SCREEN).and_then(|i| screens.get(i)) {
+            rules::set_hdr(&s.path, !s.on);
         } else if id == ID_KEEP_AWAKE {
             keep_awake_dialog(hwnd, &path, keep_awake);
         } else if id == ID_VLC_MODULE {
@@ -1251,6 +1279,7 @@ fn collector(
                 players: &players,
                 win: &win,
                 silent_for: last_sound.elapsed(),
+                hdr_on: rules::hdr_on(detail_open && cfg.ui.show_hdr),
             });
             if let Some(e) = &cfg_error {
                 snap.warnings.push((e.clone(), crate::model::Tone::Warn));
@@ -1478,6 +1507,7 @@ fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {
         track_note: None,
         active: None,
         file: None,
+        video: Default::default(),
     };
     if vars.state == PlayState::Stopped {
         return PlayerProbe::Ok(status);
@@ -1499,6 +1529,7 @@ fn probe_mpc(cfg: &Config, exe: &str, cache: &mut MediaCache) -> PlayerProbe {
         Some(Ok(m)) => {
             status.via = "HTTP + fichier".into();
             status.audio = m.tracks.clone();
+            status.video = m.video;
             if m.tracks.len() > 1 {
                 status.track_note = Some(format!(
                     "{} pistes audio : celle par défaut du fichier est affichée (MPC ne dit pas laquelle est active)",

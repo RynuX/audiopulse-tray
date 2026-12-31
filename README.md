@@ -105,6 +105,20 @@ Options › **Règles** : tant qu'une appli tourne, AudioPulse peut choisir la *
   repérée dans la seconde qui suit son lancement : un jeu qui ne regarde le HDR qu'au tout début
   peut demander d'être relancé.
 
+### HDR
+
+Options › **HDR** (ou clic droit › **HDR**) : un interrupteur par écran compatible, et les applis qui
+activent le HDR toutes seules (c'est une règle, visible aussi dans **Règles**). Un écran changé à la main
+pendant une règle garde ce choix quand elle se termine.
+
+En haut de la fenêtre de détail :
+
+- **HDR** : au moins un écran de Windows est en HDR.
+- **HDR10**, **HLG**, **HDR10+**, **Dolby Vision** : le format du film, lu dans le fichier (MKV, MP4). Un
+  film qui porte HDR10+ et Dolby Vision montre les deux. Badge grisé : Windows est en SDR.
+
+`[ui] show_hdr = false` pour ne pas les afficher.
+
 ### Activer l'interface web de MPC-HC / MPC-BE
 
 Options › Lecteur › Interface Web : cocher **Écouter sur le port** (13579 par défaut).
@@ -138,6 +152,9 @@ renseigné, et elle ne dit pas quelle piste est active.
   BitDepth du MKV, si elle existe, est affichée.
 - Atmos (DD+ JOC et TrueHD) et DTS:X (et IMAX Enhanced) sont détectés dans la première trame du
   fichier. VLC ne les signale pas : il faut un fichier local lisible.
+- Les badges HDR10+ et Dolby Vision disent ce que contient le fichier, pas ce que l'écran affiche :
+  Windows ne le publie pas, et beaucoup de lecteurs n'envoient que la base HDR10. Netflix, YouTube et
+  les autres sites ou applis de streaming n'ont pas de fichier à lire : seul le badge HDR y apparaît.
 - Navigateurs : faute d'URL, un changement de titre de fenêtre (onglet, vidéo) remet à zéro les
   canaux mémorisés.
 - Bitstream : quand un lecteur joue un format Dolby/DTS sans aucun son dans le mixeur, AudioPulse

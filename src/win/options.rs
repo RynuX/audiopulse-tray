@@ -237,6 +237,13 @@ pub fn open(owner: HWND, path: PathBuf, upmix: SharedStatus, icon: Option<HICON>
     }
 }
 
+/// Affiche une page de la fenêtre déjà ouverte.
+pub fn show_page(page: Page) {
+    if let Some(h) = with(|s| s.hwnd) {
+        activate(h, Target::Act(Action::Page(page)));
+    }
+}
+
 fn scale_of(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
 }
@@ -504,6 +511,15 @@ fn activate(hwnd: HWND, t: Target) {
                 add_rule(&app);
             }
         }
+        Action::ScreenHdr(screen, on) => rules::set_hdr(screen, *on),
+        Action::BrowseHdr => {
+            if let Some(app) = pick_exe(hwnd) {
+                edit_config(|c| {
+                    options::apply(&Action::AppHdr(app, true), c);
+                });
+            }
+        }
+        Action::DisplaySettings => open_with(w!("ms-settings:display"), PCWSTR::null()),
         Action::DeleteRule(_) => {
             edit_config(|c| {
                 options::apply(&a, c);

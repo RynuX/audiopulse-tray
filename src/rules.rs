@@ -98,6 +98,16 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Écran compatible HDR.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScreenInfo {
+    /// Chemin Windows de l'écran.
+    pub path: String,
+    /// « LG TV SSCR2 », ou « Écran 1 » s'il ne dit pas son nom.
+    pub name: String,
+    pub on: bool,
+}
+
 /// Ce que demandent, ensemble, les règles des applis ouvertes.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Wanted {

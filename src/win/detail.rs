@@ -1197,6 +1197,38 @@ impl Painter {
         (w, h)
     }
 
+    /// Badges HDR de l'en-tête, du même dessin que le nom du format audio ;
+    /// grisés quand Windows est en SDR. Renvoie l'abscisse libre à droite.
+    fn hdr_badges(&self, list: &[(&'static str, bool)], mut x: i32, y: i32) -> i32 {
+        for (name, lit) in list {
+            let w = self.text_width(name, self.fonts.caps) + self.px(12.0);
+            let h = self.px(18.0);
+            let (edge, color) = if *lit {
+                (C_TEXT, C_TEXT)
+            } else {
+                (C_NEUTRAL, C_MUTED)
+            };
+            let r = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+            self.round_rect(r, C_CARD, Some(edge), 3.0);
+            self.text(
+                name,
+                self.fonts.caps,
+                color,
+                r.left,
+                r.right,
+                y + (h - self.text_height(self.fonts.caps)) / 2,
+                DT_CENTER | DT_SINGLELINE,
+            );
+            x += w + self.px(5.0);
+        }
+        x + self.px(3.0)
+    }
+
     /// Trait vertical qui relie deux étapes, coloré selon ce qui arrive au
     /// flux (vert : sans perte, orange : changement…), avec une petite lueur,
     /// et ses étiquettes à droite (une étiquette = une info).
@@ -1435,14 +1467,16 @@ impl Painter {
         } else {
             s.status_line.clone()
         };
+        let bx = self.hdr_badges(&s.hdr, name_x + uw + self.px(10.0), self.y + self.px(2.0));
+        // Le statut cède la place aux badges s'il est trop long.
         self.text(
             &status,
             self.fonts.small,
             C_MUTED,
-            x0,
+            bx,
             x1,
             self.y + self.px(3.0),
-            DT_RIGHT | DT_SINGLELINE,
+            DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
         self.y += icon_sz.max(th) + gap;
 

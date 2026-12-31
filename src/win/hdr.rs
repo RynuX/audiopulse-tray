@@ -52,6 +52,8 @@ struct SetState {
 pub struct Screen {
     /// Chemin Windows de l'écran, stable d'un lancement à l'autre.
     pub path: String,
+    /// Nom donné par l'écran (« LG TV SSCR2 »), parfois vide.
+    pub name: String,
     pub on: bool,
     adapter: LUID,
     target: u32,
@@ -136,7 +138,8 @@ fn active_paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
     Vec::new()
 }
 
-fn device_path(a: LUID, id: u32) -> Option<String> {
+/// (chemin, nom) de l'écran.
+fn device_name(a: LUID, id: u32) -> Option<(String, String)> {
     let mut n = DISPLAYCONFIG_TARGET_DEVICE_NAME {
         header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(
             DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -148,9 +151,12 @@ fn device_path(a: LUID, id: u32) -> Option<String> {
     if unsafe { DisplayConfigGetDeviceInfo(&mut n.header) } != 0 {
         return None;
     }
-    let p = &n.monitorDevicePath;
-    let len = p.iter().position(|c| *c == 0).unwrap_or(p.len());
-    (len > 0).then(|| String::from_utf16_lossy(&p[..len]))
+    let text = |p: &[u16]| {
+        let len = p.iter().position(|c| *c == 0).unwrap_or(p.len());
+        String::from_utf16_lossy(&p[..len])
+    };
+    let path = text(&n.monitorDevicePath);
+    (!path.is_empty()).then(|| (path, text(&n.monitorFriendlyDeviceName)))
 }
 
 /// Écrans allumés qui acceptent le HDR.
@@ -162,12 +168,13 @@ pub fn screens() -> Vec<Screen> {
         let Some((true, on)) = recent.or_else(|| state_classic(a, id)) else {
             continue;
         };
-        let Some(path) = device_path(a, id) else {
+        let Some((path, name)) = device_name(a, id) else {
             continue;
         };
         if !v.iter().any(|s| s.path == path) {
             v.push(Screen {
                 path,
+                name,
                 on,
                 adapter: a,
                 target: id,
