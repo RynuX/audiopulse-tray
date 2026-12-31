@@ -8,9 +8,9 @@
 //! disque avant tout changement, pour être rétablis même après un plantage.
 
 use super::upmix_engine::SharedStatus;
-use super::{hdr, policy, process};
+use super::{hdr, policy, process, profile};
 use crate::config::{self, Config};
-use crate::rules::{Saved, ScreenInfo, Tracker, Wanted};
+use crate::rules::{KnownApp, Saved, ScreenInfo, ScreenProfile, Tracker, Wanted};
 use crate::upmix::Mode;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -22,8 +22,9 @@ const WATCH: Duration = Duration::from_secs(5);
 /// Une sortie HDMI disparaît un instant quand le HDR change : la demande
 /// attend son retour.
 const OUTPUT_WAIT: Duration = Duration::from_secs(15);
-/// Applis proposées dans les options.
+/// Applis proposées dans les options, et applis dont on garde le chemin.
 const MAX_APPS: usize = 8;
+const MAX_KNOWN: usize = 64;
 
 struct Live {
     wanted: Wanted,
@@ -33,14 +34,16 @@ struct Live {
     skip_awake: bool,
     /// Sortie à mettre par défaut, et date de la demande.
     output: Option<(String, Instant)>,
-    /// Applis entendues, la plus récente d'abord.
-    heard: Vec<String>,
-    /// Écrans compatibles HDR, si quelqu'un l'a demandé.
+    /// Applis vues, la plus récente d'abord ; gardées dans `apps.json`.
+    apps: Vec<KnownApp>,
+    apps_changed: bool,
+    /// Écrans allumés, si quelqu'un l'a demandé.
     screens: Option<Vec<ScreenInfo>>,
     /// Changements demandés à la main : (écran, HDR).
     asks: Vec<(String, bool)>,
     watched: Option<Instant>,
     hdr_failed: bool,
+    profile_failed: bool,
     stopping: bool,
 }
 
@@ -50,16 +53,19 @@ static LIVE: Mutex<Live> = Mutex::new(Live {
         output: None,
         upmix: None,
         keep_awake: None,
-        hdr: false,
+        hdr: None,
+        profiles: Vec::new(),
     },
     skip_upmix: false,
     skip_awake: false,
     output: None,
-    heard: Vec::new(),
+    apps: Vec::new(),
+    apps_changed: false,
     screens: None,
     asks: Vec::new(),
     watched: None,
     hdr_failed: false,
+    profile_failed: false,
     stopping: false,
 });
 
@@ -116,26 +122,92 @@ pub fn take_output(active: impl Fn(&str) -> bool) -> Option<String> {
 
 /// Applis qui jouent du son, relevées par la collecte.
 pub fn heard(pids: impl Iterator<Item = u32>) {
-    let mut names: Vec<String> = pids
+    let paths: Vec<String> = pids
         .filter(|p| *p != std::process::id())
-        .filter_map(process::exe_name)
+        .filter_map(process::exe_path)
         .collect();
+    for p in paths {
+        note_app(&p, false);
+    }
+}
+
+/// Retient une appli et son chemin. `front` la remet en tête de liste.
+pub fn note_app(path: &str, front: bool) {
+    let name = crate::rules::file_name(path);
+    if name.is_empty() {
+        return;
+    }
     let mut l = live();
-    names.retain(|n| !l.heard.iter().any(|h| h.eq_ignore_ascii_case(n)));
-    for n in names {
-        if !l.heard.iter().any(|h| h.eq_ignore_ascii_case(&n)) {
-            l.heard.insert(0, n);
+    let app = KnownApp {
+        name: name.to_string(),
+        path: path.to_string(),
+    };
+    let old = l
+        .apps
+        .iter()
+        .position(|a| a.name.eq_ignore_ascii_case(name));
+    match old {
+        // Appli mise à jour ou déplacée : le chemin change parfois.
+        Some(i) if !front && i < MAX_APPS => {
+            if l.apps[i].path == path {
+                return;
+            }
+            l.apps[i] = app;
+        }
+        _ => {
+            if let Some(i) = old {
+                l.apps.remove(i);
+            }
+            l.apps.insert(0, app);
+            l.apps.truncate(MAX_KNOWN);
         }
     }
-    l.heard.truncate(MAX_APPS);
+    l.apps_changed = true;
+}
+
+fn apps_path(config: &Path) -> PathBuf {
+    config.with_file_name("apps.json")
+}
+
+fn load_apps(config: &Path) {
+    let saved: Vec<KnownApp> = std::fs::read_to_string(apps_path(config))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let mut l = live();
+    for a in saved {
+        if !l.apps.iter().any(|x| x.name.eq_ignore_ascii_case(&a.name)) {
+            l.apps.push(a);
+        }
+    }
+}
+
+fn save_apps(config: &Path) {
+    let apps = {
+        let mut l = live();
+        if !std::mem::take(&mut l.apps_changed) {
+            return;
+        }
+        l.apps.clone()
+    };
+    if let Ok(t) = serde_json::to_string(&apps) {
+        let _ = std::fs::write(apps_path(config), t);
+    }
+}
+
+/// Applis proposées pour une règle, d'après celles déjà vues.
+pub fn recent(apps: &[KnownApp]) -> Vec<String> {
+    apps.iter().take(MAX_APPS).map(|a| a.name.clone()).collect()
 }
 
 /// État lu par la fenêtre d'options.
 pub struct Info {
-    pub heard: Vec<String>,
+    /// Applis vues, la plus récente d'abord.
+    pub apps: Vec<KnownApp>,
     pub running: Vec<String>,
     pub screens: Option<Vec<ScreenInfo>>,
     pub hdr_failed: bool,
+    pub profile_failed: bool,
     /// Mode d'upmix imposé en ce moment par une règle.
     pub upmix: Option<Mode>,
 }
@@ -144,10 +216,11 @@ pub fn info() -> Info {
     let mut l = live();
     watch(&mut l);
     Info {
-        heard: l.heard.clone(),
+        apps: l.apps.clone(),
         running: l.wanted.apps.clone(),
         screens: l.screens.clone(),
         hdr_failed: l.hdr_failed,
+        profile_failed: l.profile_failed,
         upmix: l.wanted.upmix.filter(|_| !l.skip_upmix),
     }
 }
@@ -169,7 +242,7 @@ pub fn hdr_on(fresh: bool) -> Option<bool> {
     l.screens.as_ref().map(|v| v.iter().any(|s| s.on))
 }
 
-/// Écrans compatibles HDR, tels que Windows les décrit maintenant.
+/// Écrans allumés, tels que Windows les décrit maintenant.
 pub fn screens() -> Vec<ScreenInfo> {
     hdr::screens()
         .into_iter()
@@ -181,7 +254,9 @@ pub fn screens() -> Vec<ScreenInfo> {
                 s.name
             },
             path: s.path,
+            hdr: s.capable,
             on: s.on,
+            profiles: profile::list(s.source.0, s.source.1),
         })
         .collect()
 }
@@ -213,8 +288,8 @@ fn apply_asks(config: &Path) {
         let s = g.get_or_insert_with(Saved::default);
         let screens = hdr::screens();
         for (path, on) in &asks {
-            if s.hdr_screens.contains(path) {
-                s.hdr_screens.retain(|p| p != path);
+            if s.hdr_before.iter().any(|m| m.screen == *path) {
+                s.hdr_before.retain(|m| m.screen != *path);
                 store(config, s);
             }
             ok &= screens
@@ -246,40 +321,52 @@ fn store(config: &Path, s: &Saved) {
     }
 }
 
-/// Active le HDR des écrans compatibles, ou l'éteint sur ceux qu'AudioPulse
-/// avait allumés. Renvoie `false` si Windows a refusé.
-fn apply_hdr(config: &Path, s: &mut Saved, want: bool) -> bool {
+/// Active, coupe ou remet le HDR des écrans compatibles. Renvoie `false` si
+/// Windows a refusé.
+fn apply_hdr(config: &Path, s: &mut Saved, want: Option<bool>) -> bool {
     if want == s.hdr {
         return true;
     }
     let screens = hdr::screens();
-    if want {
-        // Aucun écran compatible allumé : on réessaie au prochain passage,
-        // une télé peut être allumée après l'appli.
-        if screens.is_empty() {
-            return true;
-        }
-        let off: Vec<_> = screens.iter().filter(|x| !x.on).collect();
-        s.hdr = true;
-        s.hdr_screens = off.iter().map(|x| x.path.clone()).collect();
+    let list: Vec<(String, bool)> = screens
+        .iter()
+        .filter(|x| x.capable)
+        .map(|x| (x.path.clone(), x.on))
+        .collect();
+    let changes = s.plan_hdr(want, &list);
+    // Noté avant de changer quoi que ce soit.
+    if want.is_some() {
         store(config, s);
-        let done: Vec<String> = off
-            .iter()
-            .filter(|x| hdr::set(x, true))
-            .map(|x| x.path.clone())
-            .collect();
-        let ok = done.len() == s.hdr_screens.len();
-        s.hdr_screens = done;
-        ok
-    } else {
-        let mine = std::mem::take(&mut s.hdr_screens);
-        s.hdr = false;
-        let mut ok = true;
-        for x in screens.iter().filter(|x| x.on && mine.contains(&x.path)) {
-            ok &= hdr::set(x, false);
-        }
-        ok
     }
+    let mut ok = true;
+    for (path, on) in changes {
+        ok &= screens
+            .iter()
+            .find(|x| x.path == path)
+            .is_some_and(|x| hdr::set(x, on));
+    }
+    ok
+}
+
+/// Met ou remet les profils couleur. Renvoie `false` en cas d'échec.
+fn apply_profiles(config: &Path, s: &mut Saved, want: &[ScreenProfile]) -> bool {
+    if want.is_empty() && s.profiles.is_empty() {
+        return true;
+    }
+    let screens = hdr::screens();
+    let list: Vec<(String, bool)> = screens.iter().map(|x| (x.path.clone(), x.on)).collect();
+    let source = |path: &str| screens.iter().find(|x| x.path == path).map(|x| x.source);
+    let before = s.clone();
+    let (changes, mut ok) = s.plan_profiles(want, &list, |path, hdr| {
+        source(path).and_then(|(a, id)| profile::current(a, id, hdr))
+    });
+    if *s != before && !want.is_empty() {
+        store(config, s);
+    }
+    for (path, hdr, name) in changes {
+        ok &= source(&path).is_some_and(|(a, id)| profile::set(a, id, hdr, &name));
+    }
+    ok
 }
 
 /// Une règle en cours ? Compare aussi le chemin si la règle en donne un.
@@ -299,7 +386,9 @@ pub fn run(path: PathBuf, status: SharedStatus) {
     if let Ok(mut s) = SAVED.lock() {
         *s = Some(load(&path));
     }
+    load_apps(&path);
     loop {
+        save_apps(&path);
         let m = config::modified(&path);
         if m != mtime {
             // Fichier invalide, ou vide car en cours d'écriture : on garde les
@@ -373,6 +462,16 @@ pub fn run(path: PathBuf, status: SharedStatus) {
                 store(&path, s);
                 live().hdr_failed = !ok;
             }
+            // Après le HDR : chaque mode a son profil.
+            let marks = s.profiles.clone();
+            let ok = apply_profiles(&path, s, &wanted.profiles);
+            let changed = s.profiles != marks;
+            if changed {
+                store(&path, s);
+            }
+            if changed || !ok {
+                live().profile_failed = !ok;
+            }
         }
         let l = live();
         if l.asks.is_empty() {
@@ -393,7 +492,9 @@ pub fn shutdown(config: &Path, status: &SharedStatus) {
     if let Some(id) = s.plan_output(None, false, current.as_deref()) {
         let _ = policy::set_default_output(&id);
     }
-    apply_hdr(config, &mut s, false);
+    // Les profils d'abord : ils sont remis pour chaque mode, HDR ou SDR.
+    apply_profiles(config, &mut s, &[]);
+    apply_hdr(config, &mut s, None);
     // Sortie inconnue pour l'instant : elle reste notée pour la prochaine fois.
     store(config, &s);
 }

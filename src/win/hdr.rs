@@ -54,7 +54,11 @@ pub struct Screen {
     pub path: String,
     /// Nom donné par l'écran (« LG TV SSCR2 »), parfois vide.
     pub name: String,
+    /// Accepte le HDR.
+    pub capable: bool,
     pub on: bool,
+    /// Désignent l'écran pour les profils couleur.
+    pub source: (LUID, u32),
     adapter: LUID,
     target: u32,
     /// Requêtes de Windows 11 24H2.
@@ -159,15 +163,13 @@ fn device_name(a: LUID, id: u32) -> Option<(String, String)> {
     (!path.is_empty()).then(|| (path, text(&n.monitorFriendlyDeviceName)))
 }
 
-/// Écrans allumés qui acceptent le HDR.
+/// Écrans allumés.
 pub fn screens() -> Vec<Screen> {
     let mut v: Vec<Screen> = Vec::new();
     for p in active_paths() {
         let (a, id) = (p.targetInfo.adapterId, p.targetInfo.id);
         let recent = state_recent(a, id);
-        let Some((true, on)) = recent.or_else(|| state_classic(a, id)) else {
-            continue;
-        };
+        let (capable, on) = recent.or_else(|| state_classic(a, id)).unwrap_or_default();
         let Some((path, name)) = device_name(a, id) else {
             continue;
         };
@@ -175,7 +177,9 @@ pub fn screens() -> Vec<Screen> {
             v.push(Screen {
                 path,
                 name,
-                on,
+                capable,
+                on: capable && on,
+                source: (p.sourceInfo.adapterId, p.sourceInfo.id),
                 adapter: a,
                 target: id,
                 recent: recent.is_some(),

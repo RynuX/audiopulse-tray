@@ -299,7 +299,7 @@ check = {update_check}
 # Règles par appli : tant que l'appli tourne, ces réglages remplacent les autres,
 # puis tout revient comme avant. Le plus simple : Options › Règles.
 # app : « jeu.exe », ou le chemin complet. Un réglage absent = ne pas changer.
-# upmix : "off" | "x2" | "x3". hdr = true : HDR sur les écrans compatibles.
+# upmix : "off" | "x2" | "x3". hdr = true / false : HDR activé ou coupé sur les écrans compatibles.
 "#,
             poll = self.poll_interval_ms,
             speakers = esc(&self.speakers),
@@ -344,8 +344,22 @@ check = {update_check}
             if let Some(k) = r.keep_awake {
                 text.push_str(&format!("keep_awake = {k}\n"));
             }
-            if r.hdr {
-                text.push_str("hdr = true\n");
+            if let Some(on) = r.hdr {
+                text.push_str(&format!("hdr = {on}\n"));
+            }
+            if !r.profiles.is_empty() {
+                let list: Vec<String> = r
+                    .profiles
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{{ screen = \"{}\", profile = \"{}\" }}",
+                            esc(&p.screen),
+                            esc(&p.profile)
+                        )
+                    })
+                    .collect();
+                text.push_str(&format!("profiles = [{}]\n", list.join(", ")));
             }
         }
         text
@@ -429,12 +443,17 @@ mod tests {
                 output_name: "TV \"salon\" (HDMI)".into(),
                 upmix: "x2".into(),
                 keep_awake: Some(false),
-                hdr: true,
+                hdr: Some(true),
+                profiles: vec![crate::rules::ScreenProfile {
+                    screen: r"\\?\DISPLAY#LG#1".into(),
+                    profile: "Cinéma P3.icm".into(),
+                }],
                 ..Default::default()
             },
             crate::rules::Rule {
                 app: "vlc.exe".into(),
                 enabled: false,
+                hdr: Some(false),
                 ..Default::default()
             },
         ];
