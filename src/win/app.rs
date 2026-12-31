@@ -790,7 +790,8 @@ fn show_menu() {
             }
         }
         // HDR : un interrupteur par écran compatible.
-        let screens = rules::screens();
+        let mut screens = rules::screens();
+        screens.retain(|s| s.hdr);
         if !screens.is_empty() {
             if let Ok(sub) = CreatePopupMenu() {
                 for (i, s) in screens.iter().enumerate() {

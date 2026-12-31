@@ -4,7 +4,7 @@
 
 use crate::channels::Layout;
 use crate::config::{Config, SourcePriority};
-use crate::rules::{file_name, Rule, ScreenInfo};
+use crate::rules::{file_name, Rule, ScreenInfo, ScreenProfile};
 use crate::upmix::Mode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,13 +58,28 @@ pub struct Env {
     pub heard: Vec<String>,
     /// Applis dont la règle est en cours.
     pub running: Vec<String>,
-    /// Écrans compatibles HDR (`None` : pas encore regardé).
+    /// Titre lisible des applis connues : (« vlc.exe », « VLC media player »).
+    pub titles: Vec<(String, String)>,
+    /// Écrans allumés (`None` : pas encore regardé).
     pub screens: Option<Vec<ScreenInfo>>,
     pub hdr_failed: bool,
+    pub profile_failed: bool,
     /// Mode d'upmix imposé en ce moment par une règle.
     pub rule_upmix: Option<Mode>,
     /// Règle ouverte dans la page « Règles » (nom de l'appli).
     pub open_rule: Option<String>,
+}
+
+impl Env {
+    /// « VLC media player », sinon « vlc.exe ».
+    fn title(&self, app: &str) -> String {
+        let name = file_name(app);
+        self.titles
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map_or(name, |(_, t)| t)
+            .to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,8 +170,11 @@ pub enum Action {
     DeleteRule(String),
     /// Active ou coupe le HDR de cet écran, maintenant.
     ScreenHdr(String, bool),
-    /// HDR tant que cette appli tourne : une règle, créée au besoin.
-    AppHdr(String, bool),
+    /// HDR tant que cette appli tourne : une règle, créée au besoin. `None` :
+    /// ne pas changer.
+    AppHdr(String, Option<bool>),
+    /// Tous les réglages de cette appli, dans la page « Règles ».
+    OpenApp(String),
     /// Choisit sur le disque une appli à passer en HDR.
     BrowseHdr,
     /// Page « Affichage » des paramètres de Windows.
@@ -172,7 +190,9 @@ pub enum RuleEdit {
     Output(Option<(String, String)>),
     Upmix(Option<Mode>),
     KeepAwake(Option<bool>),
-    Hdr(bool),
+    Hdr(Option<bool>),
+    /// (écran, profil) ; `None` : ne pas changer.
+    Profile(String, Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +205,8 @@ pub enum Control {
     Stepper(Step, String),
     Text(Field),
     Button(&'static str, Action),
+    /// Choix court à droite de la ligne, et bouton « … » pour la suite.
+    Segment(Vec<(String, bool, Action)>, Action),
     /// Simple information.
     None,
 }
@@ -194,6 +216,8 @@ pub struct Row {
     pub label: String,
     pub help: String,
     pub control: Control,
+    /// Appli dont l'icône précède le libellé.
+    pub icon: Option<String>,
 }
 
 fn row(label: &str, help: &str, control: Control) -> Row {
@@ -201,6 +225,7 @@ fn row(label: &str, help: &str, control: Control) -> Row {
         label: label.into(),
         help: help.into(),
         control,
+        icon: None,
     }
 }
 
@@ -422,9 +447,11 @@ fn hdr_rows(c: &Config, env: &Env) -> Vec<Row> {
     let none = |help: &str| row("Écrans", help, Control::None);
     match env.screens.as_deref() {
         None => v.push(none("Recherche…")),
-        Some([]) => v.push(none("Aucun écran compatible HDR allumé.")),
+        Some(list) if !list.iter().any(|s| s.hdr) => {
+            v.push(none("Aucun écran compatible HDR allumé."))
+        }
         Some(list) => {
-            for s in list {
+            for s in list.iter().filter(|s| s.hdr) {
                 v.push(row(
                     &s.name,
                     if env.hdr_failed {
@@ -440,31 +467,53 @@ fn hdr_rows(c: &Config, env: &Env) -> Vec<Row> {
         }
     }
 
-    // Applis qui ont une règle, puis celles entendues récemment.
-    let mut apps: Vec<(String, bool, Action)> = c
-        .rules
-        .iter()
-        .map(|r| {
-            let name = file_name(&r.app);
-            let label = if r.enabled {
-                name.to_string()
-            } else {
-                format!("{name} (suspendue)")
-            };
-            (label, r.hdr, Action::AppHdr(r.app.clone(), !r.hdr))
-        })
-        .collect();
+    v.push(row(
+        "Par appli",
+        "Tant qu'elle est ouverte. Auto : l'écran reste comme il est.",
+        Control::Button("Ajouter…", Action::BrowseHdr),
+    ));
+    // Applis qui ont une règle, puis celles vues récemment.
+    let mut apps: Vec<(String, Option<&Rule>)> =
+        c.rules.iter().map(|r| (r.app.clone(), Some(r))).collect();
     for a in &env.heard {
-        if !c.rules.iter().any(|r| r.is_for(a)) {
-            apps.push((a.clone(), false, Action::AppHdr(a.clone(), true)));
+        if !c
+            .rules
+            .iter()
+            .any(|r| file_name(&r.app).eq_ignore_ascii_case(a))
+        {
+            apps.push((a.clone(), None));
         }
     }
-    apps.push(("Parcourir…".into(), false, Action::BrowseHdr));
-    v.push(row(
-        "HDR automatique",
-        "S'active quand l'appli s'ouvre, se coupe quand elle se ferme.",
-        Control::Choice(apps),
-    ));
+    for (app, rule) in apps {
+        let cur = rule.and_then(|r| r.hdr);
+        let chip = |label: &str, v: Option<bool>| {
+            let a = Action::AppHdr(app.clone(), v);
+            (label.to_string(), cur == v, a)
+        };
+        let mut help = String::new();
+        if let Some(r) = rule {
+            help.push_str(state(r, env));
+        }
+        help.push_str(file_name(&app));
+        if rule.is_some_and(|r| !r.profiles.is_empty()) {
+            help.push_str(" · Profil couleur");
+        }
+        v.push(Row {
+            icon: Some(app.clone()),
+            ..row(
+                &env.title(&app),
+                &help,
+                Control::Segment(
+                    vec![
+                        chip("Auto", None),
+                        chip("ON", Some(true)),
+                        chip("OFF", Some(false)),
+                    ],
+                    Action::OpenApp(app.clone()),
+                ),
+            )
+        });
+    }
     v.push(row(
         "Badges dans la fenêtre de détail",
         "HDR10, HDR10+, HLG et Dolby Vision du film, HDR de Windows.",
@@ -475,6 +524,70 @@ fn hdr_rows(c: &Config, env: &Env) -> Vec<Row> {
         "",
         Control::Button("Ouvrir", Action::DisplaySettings),
     ));
+    v
+}
+
+fn state(r: &Rule, env: &Env) -> &'static str {
+    if !r.enabled {
+        "Suspendue · "
+    } else if env.running.iter().any(|a| r.is_for(a)) {
+        "En cours · "
+    } else {
+        ""
+    }
+}
+
+/// Profil couleur de la règle, écran par écran.
+fn profile_rows(r: &Rule, env: &Env) -> Vec<Row> {
+    let screens = env.screens.as_deref().unwrap_or_default();
+    let mut v = Vec::new();
+    for s in screens {
+        let chosen = r.profiles.iter().find(|p| p.screen == s.path);
+        let mut names = s.profiles.clone().unwrap_or_default();
+        // Profil retiré de l'écran depuis : le choix reste visible.
+        if let Some(p) = chosen.filter(|p| !names.contains(&p.profile)) {
+            names.push(p.profile.clone());
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let act =
+            |p: Option<String>| Action::Rule(r.app.clone(), RuleEdit::Profile(s.path.clone(), p));
+        let mut list = vec![("Ne pas changer".to_string(), chosen.is_none(), act(None))];
+        for n in names {
+            let on = chosen.is_some_and(|p| p.profile == n);
+            let label = n
+                .rsplit_once('.')
+                .map_or(n.as_str(), |(a, _)| a)
+                .to_string();
+            list.push((label, on, act(Some(n))));
+        }
+        v.push(row(
+            &format!("Profil couleur · {}", s.name),
+            if env.profile_failed && chosen.is_some() {
+                "Windows n'a pas accepté ce profil."
+            } else {
+                "Ceux associés à cet écran dans Windows."
+            },
+            Control::Choice(list),
+        ));
+    }
+    if v.is_empty() && !screens.is_empty() {
+        v.push(if screens.iter().any(|s| s.profiles.is_some()) {
+            row(
+                "Profil couleur",
+                "Aucun profil associé à l'écran. Ajoute-le dans Affichage › Profil de couleur.",
+                Control::Button("Ouvrir", Action::DisplaySettings),
+            )
+        } else {
+            row(
+                "Profil couleur",
+                "Demande Windows 11, avec « Utiliser mes paramètres pour ce périphérique » \
+                 coché dans Gestion des couleurs.",
+                Control::None,
+            )
+        });
+    }
     v
 }
 
@@ -495,18 +608,14 @@ fn rule_list(c: &Config, env: &Env) -> Vec<Row> {
     add.push(("Parcourir…".into(), false, Action::BrowseRule));
     let mut v = vec![row("Nouvelle règle", help, Control::Choice(add))];
     for r in &c.rules {
-        let state = if !r.enabled {
-            "Suspendue · "
-        } else if env.running.iter().any(|a| r.is_for(a)) {
-            "En cours · "
-        } else {
-            ""
-        };
-        v.push(row(
-            file_name(&r.app),
-            &format!("{state}{}", r.summary()),
-            Control::Button("Modifier", Action::OpenRule(Some(r.app.clone()))),
-        ));
+        v.push(Row {
+            icon: Some(r.app.clone()),
+            ..row(
+                &env.title(&r.app),
+                &format!("{}{}", state(r, env), r.summary()),
+                Control::Button("Modifier", Action::OpenRule(Some(r.app.clone()))),
+            )
+        });
     }
     v
 }
@@ -560,12 +669,16 @@ fn rule_rows(r: &Rule, env: &Env) -> Vec<Row> {
             act(RuleEdit::KeepAwake(k)),
         )
     };
-    vec![
-        row(
-            file_name(&r.app),
-            "",
-            Control::Button("Toutes les règles", Action::OpenRule(None)),
-        ),
+    let hdr = |label: &str, v: Option<bool>| (label.to_string(), r.hdr == v, act(RuleEdit::Hdr(v)));
+    let mut v = vec![
+        Row {
+            icon: Some(r.app.clone()),
+            ..row(
+                &env.title(&r.app),
+                file_name(&r.app),
+                Control::Button("Toutes les règles", Action::OpenRule(None)),
+            )
+        },
         row(
             "Règle active",
             "",
@@ -592,12 +705,19 @@ fn rule_rows(r: &Rule, env: &Env) -> Vec<Row> {
         row(
             "HDR",
             match (env.screens.as_deref(), env.hdr_failed) {
-                (Some([]), _) => "Aucun écran compatible détecté.",
+                (Some(l), _) if !l.iter().any(|s| s.hdr) => "Aucun écran compatible détecté.",
                 (_, true) => "Windows a refusé le dernier changement.",
-                _ => "L'active sur tous les écrans compatibles.",
+                _ => "Sur tous les écrans compatibles.",
             },
-            Control::Flag(r.hdr, act(RuleEdit::Hdr(!r.hdr))),
+            Control::Choice(vec![
+                hdr("Ne pas changer", None),
+                hdr("ON", Some(true)),
+                hdr("OFF", Some(false)),
+            ]),
         ),
+    ];
+    v.extend(profile_rows(r, env));
+    v.extend([
         row(
             "Garder la sortie numérique éveillée",
             "",
@@ -612,7 +732,8 @@ fn rule_rows(r: &Rule, env: &Env) -> Vec<Row> {
             "",
             Control::Button("Supprimer", Action::DeleteRule(r.app.clone())),
         ),
-    ]
+    ]);
+    v
 }
 
 fn toggle_value(t: Toggle, c: &Config, env: &Env) -> bool {
@@ -727,10 +848,20 @@ pub fn apply(a: &Action, c: &mut Config) -> bool {
                 }
                 RuleEdit::KeepAwake(k) => r.keep_awake = *k,
                 RuleEdit::Hdr(on) => r.hdr = *on,
+                RuleEdit::Profile(screen, p) => {
+                    r.profiles.retain(|x| x.screen != *screen);
+                    if let Some(p) = p {
+                        r.profiles.push(ScreenProfile {
+                            screen: screen.clone(),
+                            profile: p.clone(),
+                        });
+                    }
+                }
             }
         }
         Action::Page(_)
         | Action::OpenRule(_)
+        | Action::OpenApp(_)
         | Action::BrowseRule
         | Action::ScreenHdr(..)
         | Action::BrowseHdr
@@ -855,10 +986,10 @@ mod tests {
             };
             apply(&v.last().unwrap().2, &mut c);
         }
-        let Control::Flag(false, a) = by(&c, &env, "HDR").control else {
+        let Control::Choice(v) = by(&c, &env, "HDR").control else {
             panic!()
         };
-        apply(&a, &mut c);
+        apply(&v[1].2, &mut c);
         let c2 = Config::parse(&c.to_toml()).unwrap();
         assert_eq!(c2, c);
         assert_eq!(
@@ -889,7 +1020,9 @@ mod tests {
         env.screens = Some(vec![ScreenInfo {
             path: "p".into(),
             name: "TV".into(),
+            hdr: true,
             on: true,
+            profiles: None,
         }]);
         assert_eq!(first(&env).label, "TV");
         assert_eq!(
@@ -897,28 +1030,71 @@ mod tests {
             Control::Flag(true, Action::ScreenHdr("p".into(), false))
         );
 
-        let click = |c: &mut Config, app: &str| {
+        env.titles = vec![("Jeu.exe".into(), "Mon jeu".into())];
+        let click = |c: &mut Config, label: &str| {
             let list = rows(Page::Hdr, c, &env);
-            let r = list.iter().find(|r| r.label == "HDR automatique").unwrap();
-            let Control::Choice(v) = &r.control else {
+            let r = list.iter().find(|r| r.label == "Mon jeu").unwrap();
+            assert_eq!(r.icon.as_deref(), Some("jeu.exe"));
+            let Control::Segment(v, _) = &r.control else {
                 panic!()
             };
-            let a = v.iter().find(|x| x.0 == app).unwrap().2.clone();
+            assert_eq!(v.iter().filter(|x| x.1).count(), 1);
+            let a = v.iter().find(|x| x.0 == label).unwrap().2.clone();
             assert!(apply(&a, c));
         };
-        click(&mut c, "jeu.exe");
-        assert!(c.rules[0].hdr && c.rules[0].enabled);
-        click(&mut c, "jeu.exe");
+        click(&mut c, "ON");
+        assert_eq!(c.rules[0].hdr, Some(true));
+        click(&mut c, "OFF");
+        assert_eq!(c.rules[0].hdr, Some(false));
+        click(&mut c, "Auto");
         assert!(c.rules.is_empty());
         // Une règle qui sert à autre chose reste.
         c.rules.push(Rule {
             app: "jeu.exe".into(),
             upmix: "x2".into(),
-            hdr: true,
+            hdr: Some(true),
             ..Default::default()
         });
-        click(&mut c, "jeu.exe");
+        click(&mut c, "Auto");
         assert_eq!(c.rules[0].summary(), "Stéréo X2");
+    }
+
+    #[test]
+    fn color_profile_per_screen() {
+        let screen = |profiles| ScreenInfo {
+            path: "p".into(),
+            name: "TV".into(),
+            profiles,
+            ..Default::default()
+        };
+        let mut c = Config::default();
+        apply(&Action::AddRule("vlc.exe".into()), &mut c);
+        let mut env = Env {
+            open_rule: Some("vlc.exe".into()),
+            screens: Some(vec![screen(Some(vec!["Ciné.P3.icm".into()]))]),
+            ..Default::default()
+        };
+        let find = |c: &Config, env: &Env| {
+            let v = rows(Page::Rules, c, env);
+            v.into_iter()
+                .find(|r| r.label.starts_with("Profil couleur"))
+                .unwrap()
+        };
+        let r = find(&c, &env);
+        assert_eq!(chosen(&r), ["Ne pas changer"]);
+        let Control::Choice(v) = r.control else {
+            panic!()
+        };
+        apply(&v[1].2, &mut c);
+        assert_eq!(c.rules[0].profiles[0].profile, "Ciné.P3.icm");
+        assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+        // Retiré de Windows depuis : le choix reste visible.
+        env.screens = Some(vec![screen(Some(Vec::new()))]);
+        assert_eq!(chosen(&find(&c, &env)), ["Ciné.P3"]);
+        c.rules[0].profiles.clear();
+        assert!(matches!(find(&c, &env).control, Control::Button(..)));
+        env.screens = Some(vec![screen(None)]);
+        assert_eq!(find(&c, &env).control, Control::None);
     }
 
     #[test]

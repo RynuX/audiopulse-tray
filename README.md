@@ -101,14 +101,21 @@ Options › **Règles** : tant qu'une appli tourne, AudioPulse peut choisir la *
 - L'état d'avant est noté dans `%APPDATA%\AudioPulseTray\rules-state.json` avant tout changement : après
   un plantage, il est rétabli au lancement suivant.
 - Deux exécutables de même nom : écrire le chemin complet dans `app`, dans `config.toml`.
-- Le HDR s'active sur tous les écrans allumés compatibles ; ceux déjà en HDR y restent. L'appli est
+- **HDR** ON ou OFF vaut pour tous les écrans allumés compatibles ; chacun retrouve ensuite son état d'avant. L'appli est
   repérée dans la seconde qui suit son lancement : un jeu qui ne regarde le HDR qu'au tout début
   peut demander d'être relancé.
 
+- **Profil couleur** (Windows 11) : par écran, parmi les profils ICC déjà associés à cet écran dans
+  Windows (Paramètres › Affichage › Profil de couleur). Windows garde un profil pour le SDR et un autre
+  pour le HDR : AudioPulse change celui du mode en cours. Un lecteur qui gère lui-même les couleurs
+  (madVR, mpv) peut l'ignorer ou ne le lire qu'au lancement.
+- Les applis déjà vues (nom et chemin, pour l'icône) sont gardées dans `apps.json`, à côté de `config.toml`.
+
 ### HDR
 
-Options › **HDR** (ou clic droit › **HDR**) : un interrupteur par écran compatible, et les applis qui
-activent le HDR toutes seules (c'est une règle, visible aussi dans **Règles**). Un écran changé à la main
+Options › **HDR** (ou clic droit › **HDR**) : un interrupteur par écran compatible, et la liste
+des applis avec leur icône : **ON** ou **OFF** tant que l'appli tourne, **Auto** pour ne rien changer. Le
+bouton **…** ouvre tous ses réglages (sortie, upmix, profil couleur : c'est sa règle). Un écran changé à la main
 pendant une règle garde ce choix quand elle se termine.
 
 En haut de la fenêtre de détail :

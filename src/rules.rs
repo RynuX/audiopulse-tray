@@ -26,7 +26,20 @@ pub struct Rule {
     /// "" | "off" | "x2" | "x3".
     pub upmix: String,
     pub keep_awake: Option<bool>,
-    pub hdr: bool,
+    /// `Some(false)` coupe le HDR tant que l'appli tourne.
+    pub hdr: Option<bool>,
+    /// Profils couleur, un par écran au plus.
+    pub profiles: Vec<ScreenProfile>,
+}
+
+/// Profil couleur demandé pour un écran.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenProfile {
+    /// Chemin Windows de l'écran.
+    pub screen: String,
+    /// « Cinema P3.icm ».
+    pub profile: String,
 }
 
 impl Default for Rule {
@@ -38,7 +51,8 @@ impl Default for Rule {
             output_name: String::new(),
             upmix: String::new(),
             keep_awake: None,
-            hdr: false,
+            hdr: None,
+            profiles: Vec::new(),
         }
     }
 }
@@ -83,8 +97,13 @@ impl Rule {
             Some(false) => v.push("Sortie non maintenue".into()),
             None => {}
         }
-        if self.hdr {
-            v.push("HDR".into());
+        match self.hdr {
+            Some(true) => v.push("HDR".into()),
+            Some(false) => v.push("Sans HDR".into()),
+            None => {}
+        }
+        if !self.profiles.is_empty() {
+            v.push("Profil couleur".into());
         }
         if v.is_empty() {
             "Aucun réglage choisi".into()
@@ -98,14 +117,28 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// Écran compatible HDR.
+/// Écran allumé.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScreenInfo {
     /// Chemin Windows de l'écran.
     pub path: String,
     /// « LG TV SSCR2 », ou « Écran 1 » s'il ne dit pas son nom.
     pub name: String,
+    /// L'écran accepte le HDR.
+    pub hdr: bool,
+    /// Le HDR est actif.
     pub on: bool,
+    /// Profils couleur associés à l'écran ; `None` si Windows ne permet pas
+    /// de les changer (Windows 10, réglage commun à tous les comptes).
+    pub profiles: Option<Vec<String>>,
+}
+
+/// Appli déjà vue, avec le chemin de son exécutable pour son icône.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnownApp {
+    pub name: String,
+    pub path: String,
 }
 
 /// Ce que demandent, ensemble, les règles des applis ouvertes.
@@ -116,7 +149,8 @@ pub struct Wanted {
     pub output: Option<String>,
     pub upmix: Option<Mode>,
     pub keep_awake: Option<bool>,
-    pub hdr: bool,
+    pub hdr: Option<bool>,
+    pub profiles: Vec<ScreenProfile>,
 }
 
 /// Retient l'ordre d'ouverture des applis qui ont une règle.
@@ -159,7 +193,12 @@ impl Tracker {
             }
             w.upmix = w.upmix.or(r.upmix_mode());
             w.keep_awake = w.keep_awake.or(r.keep_awake);
-            w.hdr |= r.hdr;
+            w.hdr = w.hdr.or(r.hdr);
+            for p in &r.profiles {
+                if !w.profiles.iter().any(|x| x.screen == p.screen) {
+                    w.profiles.push(p.clone());
+                }
+            }
         }
         w
     }
@@ -178,13 +217,135 @@ pub struct OutputMark {
 #[serde(default)]
 pub struct Saved {
     pub output: Option<OutputMark>,
-    /// Le HDR a été demandé par une règle.
-    pub hdr: bool,
-    /// Écrans dont AudioPulse a activé le HDR (ceux déjà en HDR n'y sont pas).
-    pub hdr_screens: Vec<String>,
+    /// État HDR demandé par une règle.
+    pub hdr: Option<bool>,
+    /// Écrans dont AudioPulse a changé le HDR, avec leur état d'avant.
+    pub hdr_before: Vec<HdrMark>,
+    pub profiles: Vec<ProfileMark>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HdrMark {
+    pub screen: String,
+    pub on: bool,
+}
+
+/// Profil couleur remplacé par une règle. Windows en garde un pour le mode
+/// SDR et un autre pour le mode HDR de chaque écran.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileMark {
+    pub screen: String,
+    pub hdr: bool,
+    pub before: String,
+    pub set: String,
+}
+
+/// Changement de profil à faire : (écran, mode HDR, profil).
+pub type ProfileChange = (String, bool, String);
+
 impl Saved {
+    /// Décide des écrans à passer en HDR ou en SDR. `screens` : écrans
+    /// compatibles allumés, et leur état.
+    pub fn plan_hdr(
+        &mut self,
+        wanted: Option<bool>,
+        screens: &[(String, bool)],
+    ) -> Vec<(String, bool)> {
+        if wanted == self.hdr {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match wanted {
+            Some(v) => {
+                // Aucun écran compatible allumé : on réessaie au prochain
+                // passage, une télé peut être allumée après l'appli.
+                if screens.is_empty() {
+                    return out;
+                }
+                for (path, on) in screens.iter().filter(|(_, on)| *on != v) {
+                    if !self.hdr_before.iter().any(|m| m.screen == *path) {
+                        self.hdr_before.push(HdrMark {
+                            screen: path.clone(),
+                            on: *on,
+                        });
+                    }
+                    out.push((path.clone(), v));
+                }
+            }
+            None => {
+                for m in std::mem::take(&mut self.hdr_before) {
+                    // Remis seulement si l'écran est encore comme la règle
+                    // l'a mis.
+                    let now = screens.iter().find(|(p, _)| *p == m.screen);
+                    if now.is_some_and(|(_, on)| Some(*on) == self.hdr && *on != m.on) {
+                        out.push((m.screen, m.on));
+                    }
+                }
+            }
+        }
+        self.hdr = wanted;
+        out
+    }
+
+    /// Décide des profils à changer. `screens` : écrans allumés et leur état
+    /// HDR ; `current` : profil par défaut d'un écran dans un mode. Comme la
+    /// sortie, un profil n'est imposé qu'une fois. Renvoie aussi `false` si
+    /// Windows ne dit pas le profil actuel : on ne saurait pas le remettre,
+    /// donc on n'y touche pas.
+    pub fn plan_profiles(
+        &mut self,
+        wanted: &[ScreenProfile],
+        screens: &[(String, bool)],
+        current: impl Fn(&str, bool) -> Option<String>,
+    ) -> (Vec<ProfileChange>, bool) {
+        let mut out = Vec::new();
+        let mut ok = true;
+        self.profiles.retain(|m| {
+            let present = screens.iter().any(|(p, _)| *p == m.screen);
+            // Écran éteint : remis à son retour.
+            if !present || wanted.iter().any(|w| w.screen == m.screen) {
+                return true;
+            }
+            if m.before != m.set && current(&m.screen, m.hdr).as_ref() == Some(&m.set) {
+                out.push((m.screen.clone(), m.hdr, m.before.clone()));
+            }
+            false
+        });
+        for w in wanted {
+            let Some((_, hdr)) = screens.iter().find(|(p, _)| *p == w.screen) else {
+                continue;
+            };
+            let mark = self
+                .profiles
+                .iter_mut()
+                .find(|m| m.screen == w.screen && m.hdr == *hdr);
+            let now = match mark {
+                Some(m) if m.set == w.profile => continue,
+                Some(m) => {
+                    m.set = w.profile.clone();
+                    None
+                }
+                None => {
+                    let Some(before) = current(&w.screen, *hdr) else {
+                        ok = false;
+                        continue;
+                    };
+                    self.profiles.push(ProfileMark {
+                        screen: w.screen.clone(),
+                        hdr: *hdr,
+                        before: before.clone(),
+                        set: w.profile.clone(),
+                    });
+                    Some(before)
+                }
+            };
+            if now.as_ref() != Some(&w.profile) {
+                out.push((w.screen.clone(), *hdr, w.profile.clone()));
+            }
+        }
+        (out, ok)
+    }
+
     /// Décide du changement de sortie. `current` : vraie sortie actuelle ;
     /// `present` : la sortie demandée est branchée. La sortie n'est imposée
     /// qu'une fois : un choix fait à la main ensuite est respecté.
@@ -238,41 +399,41 @@ mod tests {
         music.upmix = "x2".into();
         let mut game = rule("jeu.exe");
         game.upmix = "off".into();
-        game.hdr = true;
+        game.hdr = Some(true);
         let rules = [game, music];
         let mut t = Tracker::default();
         let t0 = Instant::now();
         let w = t.update(&rules, |r| r.app == "Spotify.exe", t0);
         assert_eq!(w.upmix, Some(Mode::X2));
-        assert!(!w.hdr);
+        assert_eq!(w.hdr, None);
         // Le jeu démarre ensuite : son upmix gagne, la sortie reste.
         let t1 = t0 + Duration::from_secs(1);
         let w = t.update(&rules, |_| true, t1);
         assert_eq!(w.apps, ["jeu.exe", "Spotify.exe"]);
         assert_eq!(w.output.as_deref(), Some("casque"));
         assert_eq!(w.upmix, Some(Mode::Off));
-        assert!(w.hdr);
+        assert_eq!(w.hdr, Some(true));
         // Le jeu se ferme : retour à la règle précédente.
         let only_music = |r: &Rule| r.app == "Spotify.exe";
         let w = t.update(&rules, only_music, t1 + Duration::from_secs(1));
-        assert!(w.hdr, "encore dans le délai de grâce");
+        assert!(w.hdr.is_some(), "encore dans le délai de grâce");
         // La musique, elle, tourne toujours.
         let w = t.update(&rules, only_music, t1 + GRACE);
         assert_eq!(w.upmix, Some(Mode::X2));
-        assert!(!w.hdr);
+        assert_eq!(w.hdr, None);
     }
 
     #[test]
     fn restart_within_grace_and_suspended_rule() {
         let mut rules = vec![rule("jeu.exe")];
-        rules[0].hdr = true;
+        rules[0].hdr = Some(true);
         let mut t = Tracker::default();
         let t0 = Instant::now();
-        assert!(t.update(&rules, |_| true, t0).hdr);
+        assert!(t.update(&rules, |_| true, t0).hdr.is_some());
         let s = Duration::from_secs;
-        assert!(t.update(&rules, |_| false, t0 + s(2)).hdr);
-        assert!(t.update(&rules, |_| true, t0 + s(3)).hdr);
-        assert!(t.update(&rules, |_| false, t0 + s(6)).hdr);
+        assert!(t.update(&rules, |_| false, t0 + s(2)).hdr.is_some());
+        assert!(t.update(&rules, |_| true, t0 + s(3)).hdr.is_some());
+        assert!(t.update(&rules, |_| false, t0 + s(6)).hdr.is_some());
         rules[0].enabled = false;
         assert_eq!(t.update(&rules, |_| true, t0 + s(6)), Wanted::default());
     }
@@ -322,6 +483,63 @@ mod tests {
     }
 
     #[test]
+    fn hdr_goes_back_to_what_it_was() {
+        let both = |a, b| [("TV".to_string(), a), ("PC".to_string(), b)];
+        let mut s = Saved::default();
+        assert!(s.plan_hdr(Some(true), &[]).is_empty());
+        assert_eq!(s.hdr, None, "aucun écran : on réessaiera");
+        // La TV est déjà en HDR : elle le restera.
+        let c = s.plan_hdr(Some(true), &both(true, false));
+        assert_eq!(c, [("PC".to_string(), true)]);
+        assert!(s.plan_hdr(Some(true), &both(true, true)).is_empty());
+        // Une autre appli veut du SDR, puis tout se ferme.
+        assert_eq!(s.plan_hdr(Some(false), &both(true, true)).len(), 2);
+        let c = s.plan_hdr(None, &both(false, false));
+        assert_eq!(c, [("TV".to_string(), true)]);
+        assert_eq!(s, Saved::default());
+        // Changé à la main entre-temps : on n'y touche plus.
+        s.plan_hdr(Some(false), &both(true, false));
+        assert!(s.plan_hdr(None, &both(true, false)).is_empty());
+    }
+
+    #[test]
+    fn profiles_are_set_per_mode_then_restored() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        let now: RefCell<HashMap<(String, bool), String>> = RefCell::default();
+        let key = |hdr| ("TV".to_string(), hdr);
+        now.borrow_mut().insert(key(false), "sRGB".into());
+        now.borrow_mut().insert(key(true), "HDR".into());
+        let film = [ScreenProfile {
+            screen: "TV".into(),
+            profile: "Ciné".into(),
+        }];
+        let mut s = Saved::default();
+        let mut step = |w: &[ScreenProfile], hdr| {
+            let get = |p: &str, h: bool| now.borrow().get(&(p.to_string(), h)).cloned();
+            let (c, ok) = s.plan_profiles(w, &[("TV".into(), hdr)], get);
+            assert!(ok);
+            let n = c.len();
+            for (p, h, v) in c {
+                now.borrow_mut().insert((p, h), v);
+            }
+            n
+        };
+        assert_eq!(step(&film, false), 1);
+        assert_eq!(step(&film, false), 0);
+        // Le HDR s'active pendant le film : l'autre mode a son propre profil.
+        assert_eq!(step(&film, true), 1);
+        assert_eq!(now.borrow()[&key(true)], "Ciné");
+        assert_eq!(step(&[], true), 2);
+        assert_eq!(now.borrow()[&key(false)], "sRGB");
+        assert_eq!(now.borrow()[&key(true)], "HDR");
+        assert_eq!(s, Saved::default());
+        // Profil actuel inconnu : rien n'est changé.
+        let (c, ok) = s.plan_profiles(&film, &[("TV".into(), true)], |_, _| None);
+        assert!(c.is_empty() && !ok && s.profiles.is_empty());
+    }
+
+    #[test]
     fn names_and_summary() {
         let mut r = rule(r"D:\Jeux\Jeu.exe");
         assert!(r.wants_path());
@@ -330,7 +548,7 @@ mod tests {
         r.output = "id".into();
         r.output_name = "TV (HDMI)".into();
         r.upmix = "x3".into();
-        r.hdr = true;
+        r.hdr = Some(true);
         assert_eq!(r.summary(), "TV (HDMI) · Stéréo X3 · HDR");
     }
 }

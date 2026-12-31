@@ -10,9 +10,10 @@ use super::detail::{
 };
 use super::upmix_engine::SharedStatus;
 use super::util;
-use super::{app, rules};
+use super::{app, appinfo, rules};
 use crate::config::{self, Config};
 use crate::options::{self, Action, Control, Env, Field, Page, Row, Toggle};
+use crate::rules::KnownApp;
 use crate::vlc_module;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -67,6 +68,8 @@ struct State {
     cfg: Config,
     cfg_error: Option<String>,
     env: Env,
+    /// Chemins des applis connues, pour leurs icônes.
+    apps: Vec<KnownApp>,
     page: Page,
     hits: Vec<Hit>,
     /// Élément visé au clavier (indice dans `hits`), entouré à l'écran.
@@ -117,10 +120,15 @@ pub fn register_class(hinst: HINSTANCE) {
     }
 }
 
-fn read_env(upmix: &SharedStatus) -> Env {
+fn read_env(upmix: &SharedStatus) -> (Env, Vec<KnownApp>) {
     let up = upmix.lock().map(|u| u.clone()).unwrap_or_default();
     let r = rules::info();
-    Env {
+    let titles = r
+        .apps
+        .iter()
+        .filter_map(|a| Some((a.name.clone(), appinfo::title(&a.path)?)))
+        .collect();
+    let env = Env {
         autostart: util::autostart_enabled(),
         vlc_module: vlc_module::installed(),
         cable: up.cable,
@@ -128,13 +136,16 @@ fn read_env(upmix: &SharedStatus) -> Env {
         can_x3: up.can_x3,
         upmix_error: up.error,
         outputs: up.outputs,
-        heard: r.heard,
+        heard: rules::recent(&r.apps),
+        titles,
         running: r.running,
         screens: r.screens,
         hdr_failed: r.hdr_failed,
+        profile_failed: r.profile_failed,
         rule_upmix: r.upmix,
         open_rule: None,
-    }
+    };
+    (env, r.apps)
 }
 
 /// Ouvre la fenêtre, ou la ramène devant si elle est déjà ouverte.
@@ -204,7 +215,7 @@ pub fn open(owner: HWND, path: PathBuf, upmix: SharedStatus, icon: Option<HICON>
             .filter_map(|f| Some((*f, create_edit(hwnd, hinst, *f)?)))
             .collect();
         let (cfg, cfg_error) = config::load_or_create(&path);
-        let env = read_env(&upmix);
+        let (env, apps) = read_env(&upmix);
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 hwnd,
@@ -215,6 +226,7 @@ pub fn open(owner: HWND, path: PathBuf, upmix: SharedStatus, icon: Option<HICON>
                 cfg,
                 cfg_error,
                 env,
+                apps,
                 page: Page::default(),
                 hits: Vec::new(),
                 focus: None,
@@ -418,11 +430,12 @@ fn edit_config(f: impl FnOnce(&mut Config)) {
 /// Relit le fichier et l'état du système.
 fn reload(hwnd: HWND) {
     let changed = with(|s| {
-        let mut env = read_env(&s.upmix);
+        let (mut env, apps) = read_env(&s.upmix);
         env.open_rule = s.env.open_rule.clone();
         let (cfg, err) = config::load_or_create(&s.path);
-        let changed = env != s.env || cfg != s.cfg || err != s.cfg_error;
+        let changed = env != s.env || apps != s.apps || cfg != s.cfg || err != s.cfg_error;
         s.env = env;
+        s.apps = apps;
         s.cfg = cfg;
         s.cfg_error = err;
         changed
@@ -474,6 +487,7 @@ fn pick_exe(hwnd: HWND) -> Option<String> {
     }
     let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     let path = String::from_utf16_lossy(&buf[..len]);
+    rules::note_app(&path, true);
     Some(crate::rules::file_name(&path).to_string()).filter(|n| !n.is_empty())
 }
 
@@ -506,6 +520,10 @@ fn activate(hwnd: HWND, t: Target) {
         }
         Action::OpenRule(app) => show_rule(app.clone()),
         Action::AddRule(app) => add_rule(app),
+        Action::OpenApp(app) => {
+            with(|s| s.page = Page::Rules);
+            add_rule(app);
+        }
         Action::BrowseRule => {
             if let Some(app) = pick_exe(hwnd) {
                 add_rule(&app);
@@ -515,7 +533,7 @@ fn activate(hwnd: HWND, t: Target) {
         Action::BrowseHdr => {
             if let Some(app) = pick_exe(hwnd) {
                 edit_config(|c| {
-                    options::apply(&Action::AppHdr(app, true), c);
+                    options::apply(&Action::AppHdr(app, Some(true)), c);
                 });
             }
         }
@@ -695,7 +713,14 @@ fn draw(p: &mut Painter, s: &State, rc: RECT) -> (Vec<Hit>, i32) {
         if i > 0 {
             p.fill(rect(x0, p.y, x1 - x0, p.px(1.0).max(1)), C_LINE);
         }
-        draw_row(p, r, x0, x1, &mut hits);
+        let icon = r.icon.as_deref().map(|a| {
+            // Une règle peut porter le chemin complet.
+            let name = crate::rules::file_name(a);
+            let known = s.apps.iter().find(|k| k.name.eq_ignore_ascii_case(name));
+            let path = if a.contains('\\') { Some(a) } else { None };
+            path.or(known.map(|k| k.path.as_str())).unwrap_or(a)
+        });
+        draw_row(p, r, icon, x0, x1, &mut hits);
     }
     let max = (p.y + s.scroll + p.px(8.0) - rc.bottom).max(0);
     if max > 0 {
@@ -722,7 +747,44 @@ fn draw(p: &mut Painter, s: &State, rc: RECT) -> (Vec<Hit>, i32) {
     (hits, max)
 }
 
-fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
+/// Largeur d'une étiquette de choix.
+fn chip_width(p: &Painter, t: &str) -> i32 {
+    (p.text_width(t, p.fonts.body) + p.px(20.0)).max(p.px(40.0))
+}
+
+/// Icône de l'exécutable, ou son initiale s'il n'en a pas.
+fn draw_app_icon(p: &Painter, path: &str, title: &str, r: RECT) {
+    if p.dry {
+        return;
+    }
+    if let Some(i) = appinfo::icon(path) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        unsafe {
+            let _ = DrawIconEx(p.dc, r.left, r.top, i, w, h, 0, None, DI_NORMAL);
+        }
+        return;
+    }
+    p.round_rect(r, C_NEUTRAL, None, 5.0);
+    let first: String = title.chars().take(1).flat_map(char::to_uppercase).collect();
+    let h = p.text_height(p.fonts.body);
+    p.text(
+        &first,
+        p.fonts.body,
+        C_TEXT2,
+        r.left,
+        r.right,
+        r.top + (r.bottom - r.top - h) / 2,
+        DT_CENTER | DT_SINGLELINE,
+    );
+}
+
+fn draw_row(p: &mut Painter, r: &Row, icon: Option<&str>, left: i32, x1: i32, hits: &mut Vec<Hit>) {
+    let icon_sz = p.px(28.0);
+    let x0 = if icon.is_some() {
+        left + icon_sz + p.px(10.0)
+    } else {
+        left
+    };
     let pad = p.px(10.0);
     let ctl_h = p.px(26.0);
     let top = p.y;
@@ -733,6 +795,11 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
         Control::Stepper(..) => p.px(132.0),
         Control::Text(_) => p.px(220.0),
         Control::Button(t, _) => p.text_width(t, p.fonts.body) + p.px(28.0),
+        Control::Segment(v, _) => {
+            v.iter().map(|(t, ..)| chip_width(p, t)).sum::<i32>()
+                + p.px(4.0) * v.len() as i32
+                + p.px(30.0)
+        }
         Control::Choice(_) | Control::None => 0,
     };
     let tx1 = if ctl_w > 0 {
@@ -747,7 +814,10 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
         p.px(2.0) + p.text_extent(&r.help, p.fonts.small, tx1 - x0, DT_LEFT | DT_WORDBREAK)
     };
     let text_h = label_h + help_h;
-    let inner = if stacked { text_h } else { text_h.max(ctl_h) };
+    let mut inner = if stacked { text_h } else { text_h.max(ctl_h) };
+    if icon.is_some() {
+        inner = inner.max(icon_sz);
+    }
     let ty = top + pad + (inner - text_h) / 2;
     p.text(
         &r.label,
@@ -767,6 +837,11 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
         ty + label_h + p.px(2.0),
         DT_LEFT | DT_WORDBREAK,
     );
+
+    if let Some(path) = icon {
+        let y = top + pad + (inner - icon_sz) / 2;
+        draw_app_icon(p, path, &r.label, rect(left, y, icon_sz, icon_sz));
+    }
 
     let cx = x1 - ctl_w;
     let cy = top + pad + (inner - ctl_h) / 2;
@@ -827,6 +902,24 @@ fn draw_row(p: &mut Painter, r: &Row, x0: i32, x1: i32, hits: &mut Vec<Hit>) {
                 rect: b,
                 target: Target::Act(a.clone()),
             });
+        }
+        Control::Segment(v, more) => {
+            let mut x = cx;
+            let last = ("…".to_string(), false, more.clone());
+            for (t, on, a) in v.iter().chain([&last]) {
+                let w = if t == "…" {
+                    p.px(30.0)
+                } else {
+                    chip_width(p, t)
+                };
+                let b = rect(x, cy, w, ctl_h);
+                draw_chip(p, b, t, *on);
+                hits.push(Hit {
+                    rect: b,
+                    target: Target::Act(a.clone()),
+                });
+                x += w + p.px(4.0);
+            }
         }
         Control::Choice(v) => {
             let gap = p.px(6.0);
